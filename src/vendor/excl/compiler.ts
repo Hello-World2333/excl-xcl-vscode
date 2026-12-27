@@ -1416,6 +1416,20 @@ interface StaticValue {
   literalNumRaw?: string;
 }
 
+/** 这些内建函数没有对应的常用 XCL 词，裸写时仍默认作为可调用函数值（如 r=return、p=print）。 */
+const FUNCTION_FIRST_BUILTINS = new Set([
+  'return',
+  'print',
+  'error',
+  'if',
+  'while',
+  'try',
+  'typeof',
+  'cast',
+  'isAssignable',
+  'require',
+]);
+
 const BUILTINS = new Set([
   'add',
   'sub',
@@ -2263,7 +2277,7 @@ export class Compiler {
         if (found && !BUILTINS.has(expr.name)) {
           this.missingDollarIdents.add(expr);
         }
-        if (BUILTINS.has(expr.name)) {
+        if (BUILTINS.has(expr.name) && !this.bareBuiltinIsWord(expr.name, expected)) {
           return { type: this.staticPrimType('function'), builtin: expr.name };
         }
         return { type: this.staticPrimType('word'), literalWord: expr.name };
@@ -3450,8 +3464,10 @@ export class Compiler {
         if (binding && !BUILTINS.has(expr.name)) {
           this.missingDollarIdents.add(expr);
         }
-        if (BUILTINS.has(expr.name)) {
+        if (BUILTINS.has(expr.name) && !this.bareBuiltinIsWord(expr.name, expected)) {
           // 内建函数是一等函数值：既可以 return(...) 直接调用，也可以 r=return / r(x)。
+          // 其余内建名（尤其与 XCL 词冲突的 eq 等）在值位置默认作为词字面量；
+          // 需要函数值时可用 function 类型期望（参数/声明）或直接调用语法。
           value = { kind: 'builtin', name: expr.name };
         } else {
           value = { kind: 'word', name: expr.name };
@@ -3903,6 +3919,37 @@ export class Compiler {
    * 即使与 EXCL 内建函数重名，也必须按 XCL 词字面量处理，否则原本合法的
    * XCL 结构（例如 lr(ud(person remain eq) solidness)）会被误当成函数值。
    */
+  private expectedPrefersWord(expected: TypeNode | undefined): boolean {
+    if (!expected) return false;
+    const t = this.tryResolve(expected);
+    if (!t) return false;
+    if (t.kind === 'prim') return t.name === 'word';
+    if (t.kind === 'union') return t.members.some((m) => {
+      const r = this.tryResolve(m);
+      return !!r && r.kind === 'prim' && r.name === 'word';
+    });
+    return false;
+  }
+
+  private expectedIsFunction(expected: TypeNode | undefined): boolean {
+    if (!expected) return false;
+    const t = this.tryResolve(expected);
+    if (!t) return false;
+    if (t.kind === 'prim') return t.name === 'function';
+    if (t.kind === 'union') {
+      const members = t.members.map((m) => this.tryResolve(m)).filter((m): m is TypeNode => !!m);
+      return members.some((m) => m.kind === 'prim' && m.name === 'function') &&
+        !members.some((m) => m.kind === 'prim' && m.name === 'word');
+    }
+    return false;
+  }
+
+  private bareBuiltinIsWord(name: string, expected: TypeNode | undefined): boolean {
+    if (this.expectedPrefersWord(expected)) return true;
+    if (this.expectedIsFunction(expected)) return false;
+    return !FUNCTION_FIRST_BUILTINS.has(name);
+  }
+
   evalXclStructuralArg(expr: Expr, scope: Scope): Value[] {
     if (expr.kind === 'ident' && BUILTINS.has(expr.name)) {
       return [{ kind: 'word', name: expr.name }];
