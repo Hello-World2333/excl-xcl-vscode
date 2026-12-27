@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -919,7 +920,7 @@ function diagnosticRangeForLineCol(
   return Range.create(line, character, line, Math.min(lineText.length, character + length));
 }
 
-function validateExcl(doc: TextDocument, text: string): Diagnostic[] {
+function validateExcl(doc: TextDocument, text: string): { main: Diagnostic[]; extra: Map<string, Diagnostic[]> } {
   let sourcePath: string | undefined;
   try {
     if (doc.uri.startsWith('file://')) sourcePath = fileURLToPath(doc.uri);
@@ -930,22 +931,57 @@ function validateExcl(doc: TextDocument, text: string): Diagnostic[] {
   try {
     result = compileExcl(text, { sourcePath, disableWarnings: settings.disableWarnings });
   } catch (error) {
-    return [
-      {
-        severity: DiagnosticSeverity.Error,
-        source: 'excl',
-        message: error instanceof Error ? error.message : String(error),
-        range: Range.create(0, 0, 0, 1),
-      },
-    ];
+    return {
+      main: [
+        {
+          severity: DiagnosticSeverity.Error,
+          source: 'excl',
+          message: error instanceof Error ? error.message : String(error),
+          range: Range.create(0, 0, 0, 1),
+        },
+      ],
+      extra: new Map(),
+    };
   }
-  return result.diagnostics.map((item) => ({
-    severity: item.severity === 'error' ? DiagnosticSeverity.Error : DiagnosticSeverity.Warning,
-    source: 'excl',
-    code: item.severity === 'warning' ? 'missing-dollar' : undefined,
-    message: item.message,
-    range: diagnosticRangeForLineCol(doc, item.line, item.col, item.length ?? 0),
-  }));
+  const main: Diagnostic[] = [];
+  const extra = new Map<string, Diagnostic[]>();
+  const mainPath = sourcePath ? path.resolve(sourcePath) : undefined;
+  for (const item of result.diagnostics) {
+    let targetDoc = doc;
+    let targetUri = doc.uri;
+    if (item.file) {
+      const targetPath = path.resolve(item.file);
+      if (mainPath && targetPath !== mainPath) {
+        targetUri = pathToFileURL(targetPath).href;
+        const open = documents.get(targetUri);
+        if (open) {
+          targetDoc = open;
+        } else {
+          try {
+            targetDoc = TextDocument.create(targetUri, 'excl', 0, fs.readFileSync(targetPath, 'utf8'));
+          } catch {
+            targetDoc = doc;
+            targetUri = doc.uri;
+          }
+        }
+      }
+    }
+    const diagnostic: Diagnostic = {
+      severity: item.severity === 'error' ? DiagnosticSeverity.Error : DiagnosticSeverity.Warning,
+      source: 'excl',
+      code: item.severity === 'warning' ? 'missing-dollar' : undefined,
+      message: item.message,
+      range: diagnosticRangeForLineCol(targetDoc, item.line, item.col, item.length ?? 0),
+    };
+    if (targetUri === doc.uri) {
+      main.push(diagnostic);
+    } else {
+      const list = extra.get(targetUri) ?? [];
+      list.push(diagnostic);
+      extra.set(targetUri, list);
+    }
+  }
+  return { main, extra };
 }
 
 function validateXcl(doc: TextDocument, text: string): Diagnostic[] {
@@ -1036,18 +1072,61 @@ function validateXcl(doc: TextDocument, text: string): Diagnostic[] {
   return diagnostics;
 }
 
+const ownerExtraUris = new Map<string, Set<string>>();
+const extraUriOwners = new Map<string, Set<string>>();
+
+function clearOwnerExtraDiagnostics(ownerUri: string): void {
+  const previous = ownerExtraUris.get(ownerUri);
+  if (!previous) return;
+  ownerExtraUris.delete(ownerUri);
+  for (const targetUri of previous) {
+    const owners = extraUriOwners.get(targetUri);
+    if (!owners) continue;
+    owners.delete(ownerUri);
+    if (owners.size === 0) {
+      extraUriOwners.delete(targetUri);
+      connection.sendDiagnostics({ uri: targetUri, diagnostics: [] });
+    }
+  }
+}
+
+function publishOwnerDiagnostics(
+  ownerUri: string,
+  main: Diagnostic[],
+  extra: Map<string, Diagnostic[]>,
+): void {
+  clearOwnerExtraDiagnostics(ownerUri);
+  const ownerSet = new Set<string>();
+  ownerExtraUris.set(ownerUri, ownerSet);
+  for (const [targetUri, diagnostics] of extra) {
+    ownerSet.add(targetUri);
+    const owners = extraUriOwners.get(targetUri) ?? new Set<string>();
+    owners.add(ownerUri);
+    extraUriOwners.set(targetUri, owners);
+    connection.sendDiagnostics({ uri: targetUri, diagnostics });
+  }
+  connection.sendDiagnostics({ uri: ownerUri, diagnostics: main });
+}
+
 function validate(doc: TextDocument): void {
   if (!settings.diagnosticsEnabled) {
+    clearOwnerExtraDiagnostics(doc.uri);
     connection.sendDiagnostics({ uri: doc.uri, diagnostics: [] });
     return;
   }
   const text = doc.getText();
-  let diagnostics: Diagnostic[] = [];
+  let main: Diagnostic[] = [];
+  const extra = new Map<string, Diagnostic[]>();
   try {
-    if (doc.languageId === 'excl') diagnostics = validateExcl(doc, text);
-    else if (doc.languageId === 'xcl') diagnostics = validateXcl(doc, text);
+    if (doc.languageId === 'excl') {
+      const checked = validateExcl(doc, text);
+      main = checked.main;
+      for (const [uri, diagnostics] of checked.extra) extra.set(uri, diagnostics);
+    } else if (doc.languageId === 'xcl') {
+      main = validateXcl(doc, text);
+    }
   } catch (error) {
-    diagnostics = [
+    main = [
       {
         severity: DiagnosticSeverity.Error,
         source: doc.languageId,
@@ -1056,7 +1135,7 @@ function validate(doc: TextDocument): void {
       },
     ];
   }
-  connection.sendDiagnostics({ uri: doc.uri, diagnostics });
+  publishOwnerDiagnostics(doc.uri, main, extra);
 }
 
 /* ================================================================== *
@@ -1898,6 +1977,7 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
 
     if (typeIndices.has(i)) kind = 'type';
     else if (keywordTypeIndices.has(i)) kind = 'keyword';
+    else if (tok.value === '#include') kind = 'keyword';
     else if (tok.value === 'true' || tok.value === 'false' || tok.value === 'newline' || tok.value === 'return') {
       kind = 'keyword';
     } else if (tok.value === 'fn' && isFnLiteralStart(tokens, i)) {
@@ -2061,8 +2141,191 @@ function semanticTokensFor(doc: TextDocument) {
 }
 
 /* ================================================================== *
+ * 文件移动/重命名时自动更新 require / #include 路径
+ * ================================================================== */
+
+function decodeExclStringLiteral(raw: string): string {
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw;
+  }
+}
+
+function encodeExclStringLiteral(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function isSkippedWorkspaceDir(name: string): boolean {
+  return (
+    name === 'node_modules' ||
+    name === '.git' ||
+    name === '.hg' ||
+    name === '.svn' ||
+    name === 'dist' ||
+    name === 'out' ||
+    name === 'build' ||
+    name === '.vscode' ||
+    name === '.next'
+  );
+}
+
+function collectExclFilesForRename(roots: string[], maxFiles = 5000): string[] {
+  const collected = new Set<string>();
+  const queue = roots.map((root) => path.resolve(root));
+  for (const dir of roots) {
+    const docs = documents.all();
+    for (const doc of docs) {
+      if (doc.languageId !== 'excl' || !doc.uri.startsWith('file://')) continue;
+      try {
+        const filePath = path.resolve(fileURLToPath(doc.uri));
+        if (path.dirname(filePath) === path.resolve(dir)) collected.add(filePath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  while (queue.length > 0 && collected.size < maxFiles) {
+    const dir = queue.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (collected.size >= maxFiles) break;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!isSkippedWorkspaceDir(entry.name)) queue.push(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.excl')) {
+        collected.add(path.resolve(fullPath));
+      }
+    }
+  }
+  return [...collected];
+}
+
+interface ImportTextEdit {
+  start: number;
+  end: number;
+  newText: string;
+}
+
+function computeImportEdits(
+  text: string,
+  oldImporterPath: string,
+  newImporterPath: string,
+  renames: Map<string, string>,
+): ImportTextEdit[] {
+  const edits: ImportTextEdit[] = [];
+  const patterns = [
+    /#include[ \t]+"((?:\\.|[^"\\])*)"/g,
+    /\brequire[ \t]*\([ \t]*"((?:\\.|[^"\\])*)"/g,
+  ];
+  const seen = new Set<string>();
+  for (const pattern of patterns) {
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      const rawSpec = match[1];
+      const specOffset = match.index + match[0].lastIndexOf(`"${rawSpec}"`) + 1;
+      const spec = decodeExclStringLiteral(rawSpec);
+      const targetOld = path.isAbsolute(spec)
+        ? path.resolve(spec)
+        : path.resolve(path.dirname(oldImporterPath), spec);
+      const targetNew = renames.get(targetOld);
+      if (!targetNew || targetNew === targetOld) continue;
+      let nextSpec: string;
+      if (path.isAbsolute(spec)) {
+        nextSpec = targetNew;
+      } else {
+        let rel = path.relative(path.dirname(newImporterPath), targetNew).split(path.sep).join('/');
+        if (spec.startsWith('./') && !rel.startsWith('.')) rel = `./${rel}`;
+        nextSpec = rel;
+      }
+      if (nextSpec === spec) continue;
+      const key = `${specOffset}:${specOffset + rawSpec.length}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edits.push({
+        start: specOffset,
+        end: specOffset + rawSpec.length,
+        newText: encodeExclStringLiteral(nextSpec),
+      });
+    }
+  }
+  return edits;
+}
+
+function uriToFilePath(uri: string): string | null {
+  try {
+    return uri.startsWith('file://') ? path.resolve(fileURLToPath(uri)) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function willRenameFiles(params: { files: { oldUri: string; newUri: string }[] }): Promise<WorkspaceEdit | null> {
+  const renames = new Map<string, string>();
+  for (const file of params.files) {
+    const oldPath = uriToFilePath(file.oldUri);
+    const newPath = uriToFilePath(file.newUri);
+    if (oldPath && newPath && oldPath !== newPath) renames.set(oldPath, newPath);
+  }
+  if (renames.size === 0) return null;
+  const roots = new Set<string>();
+  try {
+    const folders = await connection.workspace.getWorkspaceFolders();
+    if (folders) for (const folder of folders) {
+      const folderPath = uriToFilePath(folder.uri);
+      if (folderPath) roots.add(folderPath);
+    }
+  } catch {
+    // fallback to open documents / renamed file directories below
+  }
+  for (const oldPath of renames.keys()) {
+    roots.add(path.dirname(oldPath));
+  }
+  for (const doc of documents.all()) {
+    if (doc.languageId !== 'excl') continue;
+    const filePath = uriToFilePath(doc.uri);
+    if (filePath) roots.add(path.dirname(filePath));
+  }
+  const candidates = collectExclFilesForRename([...roots]);
+  const changes: Record<string, { range: Range; newText: string }[]> = {};
+  for (const oldFilePath of candidates) {
+    const oldUri = pathToFileURL(oldFilePath).href;
+    const openDoc = documents.get(oldUri);
+    let text: string;
+    if (openDoc) {
+      text = openDoc.getText();
+    } else {
+      try {
+        text = fs.readFileSync(oldFilePath, 'utf8');
+      } catch {
+        continue;
+      }
+    }
+    const newFilePath = renames.get(oldFilePath) ?? oldFilePath;
+    const edits = computeImportEdits(text, oldFilePath, newFilePath, renames);
+    if (edits.length === 0) continue;
+    const editDoc =
+      openDoc ??
+      TextDocument.create(oldUri, 'excl', 0, text);
+    changes[oldUri] = edits.map((edit) => ({
+      range: Range.create(editDoc.positionAt(edit.start), editDoc.positionAt(edit.end)),
+      newText: edit.newText,
+    }));
+  }
+  if (Object.keys(changes).length === 0) return null;
+  return { changes };
+}
+
+/* ================================================================== *
  * LSP 生命周期
  * ================================================================== */
+
+connection.workspace.onWillRenameFiles((params) => willRenameFiles(params));
 
 connection.onInitialize((params: InitializeParams): InitializeResult => {
   applySettings(params.initializationOptions);
@@ -2078,6 +2341,14 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
       definitionProvider: true,
       renameProvider: { prepareProvider: true },
       documentSymbolProvider: true,
+      workspace: {
+        workspaceFolders: { supported: true },
+        fileOperations: {
+          willRename: {
+            filters: [{ pattern: { glob: '**/*.{excl,xcl}' } }],
+          },
+        },
+      },
       semanticTokensProvider: {
         legend: {
           tokenTypes: [...SEMANTIC_TOKEN_TYPES],
@@ -2150,6 +2421,7 @@ connection.onRequest('textDocument/semanticTokens/full', (params: { textDocument
 documents.onDidOpen((event) => validate(event.document));
 documents.onDidChangeContent((event) => validate(event.document));
 documents.onDidClose((event) => {
+  clearOwnerExtraDiagnostics(event.document.uri);
   connection.sendDiagnostics({ uri: event.document.uri, diagnostics: [] });
 });
 

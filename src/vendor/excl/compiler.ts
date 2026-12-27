@@ -14,6 +14,8 @@ export interface Diagnostic {
   length?: number;
   severity: 'error' | 'warning';
   message: string;
+  /** 诊断实际所属的源文件（跨 require 模块或函数定义文件时与入口文件不同）。 */
+  file?: string;
 }
 
 export interface CompileOptions {
@@ -43,12 +45,14 @@ export class CompileError extends Error {
   line?: number;
   col?: number;
   length?: number;
-  constructor(message: string, line?: number, col?: number, length?: number) {
+  file?: string;
+  constructor(message: string, line?: number, col?: number, length?: number, file?: string) {
     super(message);
     this.name = 'CompileError';
     this.line = line;
     this.col = col;
     this.length = length;
+    this.file = file;
   }
 }
 
@@ -184,12 +188,20 @@ class Parser {
   diagnostics: Diagnostic[];
   maxMacroExpansions: number;
   macroExpansions = 0;
+  file: string | null;
 
-  constructor(tokens: Token[], macros: Map<string, MacroDef>, diagnostics: Diagnostic[], maxMacroExpansions: number) {
+  constructor(
+    tokens: Token[],
+    macros: Map<string, MacroDef>,
+    diagnostics: Diagnostic[],
+    maxMacroExpansions: number,
+    file: string | null = null,
+  ) {
     this.tokens = tokens;
     this.macros = macros;
     this.diagnostics = diagnostics;
     this.maxMacroExpansions = maxMacroExpansions;
+    this.file = file;
   }
 
   peek(off = 0): Token {
@@ -255,7 +267,7 @@ class Parser {
   }
 
   error(message: string, tok: Token = this.peek()): CompileError {
-    return new CompileError(message, tok.line, tok.col, this.tokenLength(tok));
+    return new CompileError(message, tok.line, tok.col, this.tokenLength(tok), this.file ?? undefined);
   }
 
   expectPunct(v: string): Token {
@@ -264,6 +276,34 @@ class Parser {
       throw this.error(`需要 ${JSON.stringify(v)}，得到 ${t.type === 'eof' ? '输入结束' : JSON.stringify(t.value)}`, t);
     }
     return this.next();
+  }
+
+  /** 期待闭合分隔符；若已到输入结束或跑到后续行，把错误定位回未闭合的开符号。 */
+  expectClose(openTok: Token, v: string): Token {
+    if (this.isPunct(v)) return this.next();
+    const t = this.peek();
+    if (t.type === 'eof' || t.line > openTok.line) {
+      throw new CompileError(
+        `缺少与第 ${openTok.line} 行第 ${openTok.col} 列 ${JSON.stringify(openTok.value)} 配对的 ${JSON.stringify(v)}`,
+        openTok.line,
+        openTok.col,
+        this.tokenLength(openTok),
+        this.file ?? undefined,
+      );
+    }
+    throw this.error(`需要 ${JSON.stringify(v)}，得到 ${JSON.stringify(t.value)}`, t);
+  }
+
+  recordParseError(e: unknown, fallbackTok: Token = this.peek()): { line: number; col: number; length: number; message: string } {
+    const err = e instanceof CompileError ? e : new CompileError(String(e));
+    const line = err.line ?? fallbackTok.line;
+    const col = err.col ?? fallbackTok.col;
+    const length = Math.max(1, err.length ?? this.tokenLength(fallbackTok));
+    const diag: Diagnostic = { line, col, length, severity: 'error', message: err.message };
+    const file = err.file ?? this.file;
+    if (file) diag.file = file;
+    this.diagnostics.push(diag);
+    return { line, col, length, message: err.message };
   }
 
   expectIdent(): Token {
@@ -340,20 +380,10 @@ class Parser {
         }
         stmts.push(this.parseTopStmt());
       } catch (e) {
-        const err = e instanceof CompileError ? e : new CompileError(String(e));
-        const fallbackTok = this.peek();
-        const errLine = err.line ?? fallbackTok.line;
-        const errCol = err.col ?? fallbackTok.col;
-        this.diagnostics.push({
-          line: errLine,
-          col: errCol,
-          length: Math.max(1, err.length ?? this.tokenLength(fallbackTok)),
-          severity: 'error',
-          message: err.message,
-        });
+        const info = this.recordParseError(e);
         // 语法错误恢复：跳过出错行剩余记号，避免把同一句话后续的 =、[] 等
         // 误报成一连串无关错误。下一条语句从后续行继续解析。
-        while (!this.isEof() && this.peek().line <= errLine) this.next();
+        while (!this.isEof() && this.peek().line <= info.line) this.next();
         if (this.i === before) this.next();
       }
     }
@@ -394,9 +424,9 @@ class Parser {
     }
 
     if (tok.type === 'punct' && tok.value === '{') {
-      this.next();
+      const open = this.next();
       const body = this.parseBlockStmts();
-      const close = this.expectPunct('}');
+      const close = this.expectClose(open, '}');
       return { kind: 'block', body, ...this.nodeSpan(tok, close) };
     }
 
@@ -512,7 +542,19 @@ class Parser {
         this.next();
         continue;
       }
-      stmts.push(this.parseStmt());
+      const before = this.i;
+      try {
+        stmts.push(this.parseStmt());
+      } catch (e) {
+        this.recordParseError(e);
+        // 在块内就地恢复：跳过当前出错位置所在行剩余记号，保持在块内继续解析，
+        // 避免一个语法错误冒泡到顶层后把后续函数体全部当成顶层语句级联报错。
+        const current = this.peek();
+        if (current.type !== 'eof' && current.line > 0) {
+          while (!this.isEof() && this.peek().line === current.line && !this.isPunct('}')) this.next();
+        }
+        if (this.i === before) this.next();
+      }
     }
     return stmts;
   }
@@ -520,9 +562,9 @@ class Parser {
   parseStmt(): Stmt {
     const tok = this.peek();
     if (tok.type === 'punct' && tok.value === '{') {
-      this.next();
+      const open = this.next();
       const body = this.parseBlockStmts();
-      const close = this.expectPunct('}');
+      const close = this.expectClose(open, '}');
       return { kind: 'block', body, ...this.nodeSpan(tok, close) };
     }
 
@@ -573,9 +615,9 @@ class Parser {
     let t: TypeNode;
     const startTok = this.peek();
     if (this.isPunct('(')) {
-      this.next();
+      const open = this.next();
       t = this.parseType();
-      this.expectPunct(')');
+      this.expectClose(open, ')');
     } else if (this.isPunct('{')) {
       const open = this.next();
       const fields: ObjectTypeField[] = [];
@@ -608,7 +650,7 @@ class Parser {
         const fieldType = this.parseType();
         fields.push({ name: keyTok.value, type: fieldType });
       }
-      const close = this.expectPunct('}');
+      const close = this.expectClose(open, '}');
       t = {
         kind: 'object',
         fields,
@@ -630,12 +672,15 @@ class Parser {
         if (!this.areTokensAdjacent(tok, lt)) {
           throw this.error('Array<T> 的 < 必须紧贴 Array', lt);
         }
-        this.next();
+        const ltOpen = this.next();
         if (!this.isAdjacentToPrevious()) {
           throw this.error('Array<T> 的泛型参数必须紧贴 <', this.peek());
         }
         const elem = this.parseType();
         if (!this.isPunct('>')) {
+          if (this.isEof() || this.peek().line > ltOpen.line) {
+            this.expectClose(ltOpen, '>');
+          }
           throw this.error('Array<T> 缺少紧贴类型参数的 >', this.peek());
         }
         if (!this.isAdjacentToPrevious()) {
@@ -655,7 +700,7 @@ class Parser {
       if (!this.isAdjacentToPrevious()) {
         throw this.error('类型后缀 [] 或 [N] 必须紧贴类型名', this.peek());
       }
-      this.next();
+      const openSuffix = this.next();
       if (this.isPunct(']')) {
         if (!this.isAdjacentToPrevious()) {
           throw this.error('类型后缀 [] 的 ] 必须紧贴 [', this.peek());
@@ -674,6 +719,7 @@ class Parser {
           },
         };
       } else {
+        if (this.isEof()) this.expectClose(openSuffix, ']');
         const ntok = this.peek();
         if (!this.isAdjacentToPrevious()) {
           throw this.error('固定数组长度必须紧贴 [', ntok);
@@ -682,7 +728,13 @@ class Parser {
         if (ntok.type !== 'number' || !Number.isInteger(ntok.num) || (ntok.num as number) < 0) {
           throw this.error(`固定数组长度需要非负整数，得到 ${JSON.stringify(ntok.value)}`, ntok);
         }
-        if (!this.isPunct(']') || !this.isAdjacentToPrevious()) {
+        if (!this.isPunct(']')) {
+          if (!this.isEof() && this.peek().line === openSuffix.line) {
+            throw this.error('类型后缀 [N] 的 ] 必须紧贴长度数字', this.peek());
+          }
+          this.expectClose(openSuffix, ']');
+        }
+        if (!this.isAdjacentToPrevious()) {
           throw this.error('类型后缀 [N] 的 ] 必须紧贴长度数字', this.peek());
         }
         const closeLen = this.next();
@@ -717,9 +769,9 @@ class Parser {
         expr.kind !== 'fn' &&
         expr.kind !== 'typedecl'
       ) {
-        this.next();
+        const openIndex = this.next();
         const index = this.parseExpr();
-        const close = this.expectPunct(']');
+        const close = this.expectClose(openIndex, ']');
         expr = {
           kind: 'index',
           target: expr,
@@ -761,7 +813,7 @@ class Parser {
         const typeArgs: TypeNode[] = [];
         while (!this.isPunct('>')) {
           if (this.isEof()) {
-            throw this.error('泛型实参缺少闭合的 >', this.peek());
+            this.expectClose(lt, '>');
           }
           if (this.isPunct(',')) {
             throw this.error('泛型实参之间用空白分隔，EXCL 不使用逗号', this.peek());
@@ -774,19 +826,19 @@ class Parser {
         if (!this.isAdjacentToPrevious()) {
           throw this.error('泛型实参的 > 必须紧贴最后一个类型', this.peek());
         }
-        const gt = this.next();
+        const gt = this.expectClose(lt, '>');
         if (!this.isPunct('(') || !this.isAdjacentToPrevious()) {
           throw this.error('泛型调用必须在 > 后紧贴参数列表 (...)', this.peek());
         }
-        this.next(); // (
+        const openCall = this.next(); // (
         const args: Expr[] = [];
-        while (!this.isEof() && !this.isPunct(')')) {
+        while (!this.isEof() && !this.isPunct(')') && !this.isPunct('}') && !this.isPunct(']')) {
           if (this.isPunct(',')) {
             throw this.error('实参之间用空白分隔，EXCL 不使用逗号', this.peek());
           }
           args.push(this.parseExpr());
         }
-        const close = this.expectPunct(')');
+        const close = this.expectClose(openCall, ')');
         expr = {
           kind: 'call',
           callee: expr,
@@ -797,15 +849,15 @@ class Parser {
         continue;
       }
       if (this.isPunct('(') && this.isAdjacentToPrevious()) {
-        this.next();
+        const openCall = this.next();
         const args: Expr[] = [];
-        while (!this.isEof() && !this.isPunct(')')) {
+        while (!this.isEof() && !this.isPunct(')') && !this.isPunct('}') && !this.isPunct(']')) {
           if (this.isPunct(',')) {
             throw this.error('实参之间用空白分隔，EXCL 不使用逗号', this.peek());
           }
           args.push(this.parseExpr());
         }
-        const close = this.expectPunct(')');
+        const close = this.expectClose(openCall, ')');
         expr = {
           kind: 'call',
           callee: expr,
@@ -853,13 +905,9 @@ class Parser {
         this.areNextAdjacent(0)
       ) {
         // `fn(` / `fn<` 可能是函数字面量，也可能是对名为 fn 的变量/参数的调用/泛型调用。
-        // 先按函数字面量尝试解析；失败则回滚，把它当作普通标识符调用。
-        const save = this.i;
-        try {
-          return this.parseFnExpr();
-        } catch {
-          this.i = save;
-        }
+        // 只有前瞻确认像函数字面量（参数区出现 :/{/= 或泛型<...>）时才按字面量解析；
+        // 一旦认定为函数字面量，内部语法错误必须直接上报，绝不能回滚成普通调用吞掉错误位置。
+        if (this.looksLikeFnLiteral(this.i)) return this.parseFnExpr();
       }
       if (tok.value === 'type' && this.isPunct('<', 1) && this.areNextAdjacent(0)) return this.parseTypeDeclExpr();
       this.next();
@@ -901,21 +949,21 @@ class Parser {
         throw this.error('$ 后面需要紧贴变量名、@ 或 ?', tok);
       }
       if (tok.value === '[') {
-        this.next();
+        const openArray = this.next();
         const elements: Expr[] = [];
-        while (!this.isEof() && !this.isPunct(']')) {
+        while (!this.isEof() && !this.isPunct(']') && !this.isPunct(')') && !this.isPunct('}')) {
           if (this.isPunct(',')) {
             throw this.error('数组元素之间用空白分隔，EXCL 不使用逗号', this.peek());
           }
           elements.push(this.parseExpr());
         }
-        const close = this.expectPunct(']');
+        const close = this.expectClose(openArray, ']');
         return { kind: 'array', elements, ...this.nodeSpan(tok, close) };
       }
       if (tok.value === '{') {
-        this.next();
+        const openObject = this.next();
         const entries: { key: string; value: Expr; line: number; length?: number; col: number }[] = [];
-        while (!this.isEof() && !this.isPunct('}')) {
+        while (!this.isEof() && !this.isPunct('}') && !this.isPunct(')') && !this.isPunct(']')) {
           if (this.isPunct(',')) {
             throw this.error('对象字段之间用空白分隔，EXCL 不使用逗号', this.peek());
           }
@@ -954,13 +1002,13 @@ class Parser {
             length: this.tokenLength(keyTok),
           });
         }
-        const close = this.expectPunct('}');
+        const close = this.expectClose(openObject, '}');
         return { kind: 'object', entries, ...this.nodeSpan(tok, close) };
       }
       if (tok.value === '(') {
-        this.next();
+        const openGroup = this.next();
         const inner = this.parseExpr();
-        this.expectPunct(')');
+        this.expectClose(openGroup, ')');
         return inner;
       }
       if (tok.value === '-') {
@@ -978,8 +1026,44 @@ class Parser {
     );
   }
 
+  looksLikeFnLiteral(index: number): boolean {
+    const fnTok = this.tokens[index];
+    if (!fnTok) return false;
+    let openIndex = index + 1;
+    const afterFn = this.tokens[openIndex];
+    if (afterFn && afterFn.type === 'punct' && afterFn.value === '<' && this.areTokensAdjacent(fnTok, afterFn)) {
+      // 泛型函数字面量；即使泛型参数列表本身写错也按字面量处理，让 parseFnExpr 报告精确错误。
+      let j = openIndex + 1;
+      while (j < this.tokens.length) {
+        const t = this.tokens[j];
+        if (t.type === 'punct' && t.value === '>') break;
+        if (t.type === 'eof' || t.line > fnTok.line) return true;
+        j += 1;
+      }
+      if (j >= this.tokens.length) return true;
+      openIndex = j + 1;
+    }
+    const open = this.tokens[openIndex];
+    if (!open || open.type !== 'punct' || open.value !== '(') return false;
+    const prev = this.tokens[openIndex - 1];
+    if (!prev || !this.areTokensAdjacent(prev, open)) return false;
+    let depth = 0;
+    for (let j = openIndex; j < this.tokens.length; j += 1) {
+      const t = this.tokens[j];
+      if (t.type === 'eof') return false;
+      if (t.type === 'punct' && t.value === '(') depth += 1;
+      else if (t.type === 'punct' && t.value === ')') {
+        depth -= 1;
+        if (depth === 0) return false;
+      } else if (depth === 1 && t.type === 'punct' && (t.value === '{' || t.value === ':' || t.value === '=')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   parseTypeParamList(): string[] {
-    this.expectPunct('<');
+    const open = this.expectPunct('<');
     if (!this.isAdjacentToPrevious()) {
       throw this.error('类型参数必须紧贴 <', this.peek());
     }
@@ -990,7 +1074,7 @@ class Parser {
     const seen = new Set<string>();
     while (!this.isPunct('>')) {
       if (this.isEof()) {
-        throw this.error('类型参数列表缺少闭合的 >', this.peek());
+        this.expectClose(open, '>');
       }
       if (this.isPunct(',')) {
         throw this.error('类型参数之间用空白分隔，EXCL 不使用逗号', this.peek());
@@ -1013,12 +1097,13 @@ class Parser {
       throw this.error('泛型函数的类型参数列表不能为空', this.peek());
     }
     if (!this.isPunct('>')) {
+      if (this.isEof() || this.peek().line > open.line) this.expectClose(open, '>');
       throw this.error('类型参数列表缺少闭合的 >', this.peek());
     }
     if (!this.isAdjacentToPrevious()) {
       throw this.error('类型参数列表的 > 必须紧贴最后一个类型参数', this.peek());
     }
-    this.next();
+    this.expectClose(open, '>');
     return names;
   }
 
@@ -1034,7 +1119,7 @@ class Parser {
         throw this.error('泛型函数声明的 ( 必须紧贴 >', this.peek());
       }
     }
-    this.expectPunct('(');
+    const openParen = this.expectPunct('(');
     const params: Param[] = [];
     while (!this.isEof() && !this.isPunct('{')) {
       if (this.isPunct(',')) {
@@ -1106,10 +1191,10 @@ class Parser {
         length: this.tokenLength(nameTok),
       });
     }
-    this.expectPunct('{');
+    const openBrace = this.expectPunct('{');
     const body = this.parseBlockStmts();
-    this.expectPunct('}');
-    const close = this.expectPunct(')');
+    this.expectClose(openBrace, '}');
+    const close = this.expectClose(openParen, ')');
     return { kind: 'fn', params, typeParams, body, ...this.nodeSpan(start, close) };
   }
 
@@ -1118,29 +1203,36 @@ class Parser {
     if (!this.isPunct('<') || !this.isAdjacentToPrevious()) {
       throw this.error('type<...> 的 < 必须紧贴 type', this.peek());
     }
-    this.next();
+    const openType = this.next();
     if (!this.isAdjacentToPrevious()) {
       throw this.error('类型表达式必须紧贴 <', this.peek());
     }
     const typeExpr = this.parseType();
-    if (!this.isPunct('>') || !this.isAdjacentToPrevious()) {
+    if (!this.isPunct('>')) {
+      if (this.isEof() || this.peek().line > openType.line) this.expectClose(openType, '>');
       throw this.error('type<...> 的 > 必须紧贴类型表达式', this.peek());
     }
-    this.next();
+    if (!this.isAdjacentToPrevious()) {
+      throw this.error('type<...> 的 > 必须紧贴类型表达式', this.peek());
+    }
+    this.expectClose(openType, '>');
     if (!this.isPunct('(') || !this.isAdjacentToPrevious()) {
       throw this.error('type 声明的 ( 必须紧贴 >', this.peek());
     }
-    this.next();
+    const openName = this.next();
     const nameTok = this.peek();
     if (nameTok.type !== 'string') throw this.error('type 声明需要字符串类型名', nameTok);
     if (!this.isAdjacentToPrevious()) {
       throw this.error('type 声明的类型名必须紧贴 (', nameTok);
     }
     this.next();
-    if (!this.isPunct(')') || !this.isAdjacentToPrevious()) {
+    if (!this.isPunct(')')) {
+      this.expectClose(openName, ')');
+    }
+    if (!this.isAdjacentToPrevious()) {
       throw this.error('type 声明的 ) 必须紧贴类型名', this.peek());
     }
-    const endTok = this.next();
+    const endTok = this.expectClose(openName, ')');
     return { kind: 'typedecl', typeExpr, name: nameTok.value, ...this.nodeSpan(start, endTok) };
   }
 }
@@ -1197,6 +1289,9 @@ class ReturnSignal {
     this.values = values;
   }
 }
+
+/** 错误已经作为诊断加入列表，顶层捕获时不再重复在调用点冒泡一条。 */
+class ReportedCompileError extends CompileError {}
 
 /* ================================================================== *
  * XCL 内置结构
@@ -1333,25 +1428,35 @@ export class Compiler {
     const includeDiagnostics: IncludeDiagnostic[] = [];
     const expanded = expandIncludes(source, this.currentFile, includeDiagnostics);
     for (const d of includeDiagnostics) {
-      this.diagnostics.push({
+      const diag: Diagnostic = {
         line: d.line,
         col: d.col,
         length: d.length ?? 1,
         severity: 'error',
         message: d.message,
-      });
+      };
+      if (this.currentFile) diag.file = this.currentFile;
+      this.diagnostics.push(diag);
     }
     const lexed = lex(expanded);
     for (const d of lexed.diagnostics) {
-      this.diagnostics.push({
+      const diag: Diagnostic = {
         line: d.line,
         col: d.col,
         length: d.length ?? 1,
         severity: 'error',
         message: d.message,
-      });
+      };
+      if (this.currentFile) diag.file = this.currentFile;
+      this.diagnostics.push(diag);
     }
-    const parser = new Parser(lexed.tokens, lexed.macros, this.diagnostics, this.options.maxMacroExpansions);
+    const parser = new Parser(
+      lexed.tokens,
+      lexed.macros,
+      this.diagnostics,
+      this.options.maxMacroExpansions,
+      this.currentFile,
+    );
     const program = parser.parseProgram();
     const globalScope = new Scope(null);
     this.callDepth = 0;
@@ -1366,6 +1471,9 @@ export class Compiler {
           this.moduleReturnValue = this.collapseValues(e.values);
           break;
         }
+        if (e instanceof ReportedCompileError) {
+          break;
+        }
         const err = this.toCompileError(e, stmt.line, stmt.col, stmt.length ?? 1);
         this.addDiagnostic(
           err.message,
@@ -1373,6 +1481,7 @@ export class Compiler {
           err.col ?? stmt.col,
           'error',
           err.length ?? stmt.length ?? 1,
+          err.file ?? undefined,
         );
       }
       const currentGroup = this.outputGroups[this.outputGroups.length - 1];
@@ -1401,13 +1510,16 @@ export class Compiler {
     col: number,
     severity: 'error' | 'warning' = 'error',
     length = 1,
+    file?: string,
   ): void {
-    this.diagnostics.push({ line, col, length: Math.max(1, length), severity, message });
+    const diag: Diagnostic = { line, col, length: Math.max(1, length), severity, message };
+    if (file) diag.file = file;
+    this.diagnostics.push(diag);
   }
 
-  addWarning(message: string, line: number, col: number, length = 1): void {
+  addWarning(message: string, line: number, col: number, length = 1, file?: string): void {
     if (this.disableWarnings) return;
-    this.addDiagnostic(message, line, col, 'warning', length);
+    this.addDiagnostic(message, line, col, 'warning', length, file ?? this.currentFile ?? undefined);
   }
 
   toCompileError(e: unknown, line: number, col: number, length = 1): CompileError {
@@ -1415,13 +1527,20 @@ export class Compiler {
       if (e.line === undefined) e.line = line;
       if (e.col === undefined) e.col = col;
       if (e.length === undefined) e.length = length;
+      if (e.file === undefined) e.file = this.currentFile ?? undefined;
       return e;
     }
-    return new CompileError(e instanceof Error ? e.message : String(e), line, col, length);
+    return new CompileError(e instanceof Error ? e.message : String(e), line, col, length, this.currentFile ?? undefined);
   }
 
   fail(message: string, node?: SourceLoc): never {
-    throw new CompileError(message, node?.line, node?.col, Math.max(1, node?.length ?? 1));
+    throw new CompileError(
+      message,
+      node?.line,
+      node?.col,
+      Math.max(1, node?.length ?? 1),
+      this.currentFile ?? undefined,
+    );
   }
 
   /* ---------------- 类型工具 ---------------- */
@@ -1714,10 +1833,9 @@ export class Compiler {
         this.pushOutput({ kind: 'blank', text: '|' });
         return;
       case 'topExpr': {
-        if (stmt.explicit) {
-          const v = this.evalExpr(stmt.expr, scope, undefined);
-          for (const item of this.expandValueForEmit(v)) this.emitValue(item, stmt);
-        } else if (stmt.expr.kind === 'call') {
+        // 顶层不管表达式是否显式（$fn()、(unpack($v)) 等），直接调用都保留全部多返回值，
+        // 只有真正的单值上下文才取首值。
+        if (stmt.expr.kind === 'call') {
           const values = this.evalCallRaw(stmt.expr, scope, undefined);
           for (const v of values) {
             if (v.kind === 'null') continue;
@@ -1731,7 +1849,7 @@ export class Compiler {
           this.evalExpr(stmt.expr, scope, undefined);
         } else {
           const v = this.evalExpr(stmt.expr, scope, undefined);
-          this.emitValue(v, stmt);
+          for (const item of this.expandValueForEmit(v)) this.emitValue(item, stmt);
         }
         return;
       }
@@ -2022,6 +2140,7 @@ export class Compiler {
                 e.line,
                 e.col,
                 e.length,
+                e.file,
               );
             }
             throw e;
@@ -2822,7 +2941,7 @@ export class Compiler {
     if (name === 'error') {
       argcError(1, 1);
       const v = ev(0);
-      throw new CompileError(this.formatValue(v), line, col, call.length);
+      throw new CompileError(this.formatValue(v), line, col, call.length, this.currentFile ?? undefined);
     }
 
     if (name === 'print') {
@@ -3404,12 +3523,38 @@ export class Compiler {
         const result = sub.compile(moduleSource);
         const subErrors = result.diagnostics.filter((d) => d.severity === 'error');
         if (subErrors.length > 0) {
-          const first = subErrors[0];
-          this.fail(`require 加载模块失败：${spec}（第 ${first.line} 行：${first.message}）`, call);
+          // 保留模块内诊断的真实文件、行列与源码范围，不再把它们压成调用点的一条错误。
+          for (const d of result.diagnostics) {
+            const diag: Diagnostic = {
+              line: d.line,
+              col: d.col,
+              length: d.length ?? 1,
+              severity: d.severity,
+              message:
+                d.severity === 'error'
+                  ? `require 加载模块失败（${spec}）：${d.message}`
+                  : `模块 ${spec}：${d.message}`,
+              file: d.file ?? resolved,
+            };
+            this.diagnostics.push(diag);
+          }
+          throw new ReportedCompileError(
+            `require 加载模块失败：${spec}（第 ${subErrors[0].line} 行：${subErrors[0].message}）`,
+            call.line,
+            call.col,
+            call.length,
+            this.currentFile ?? undefined,
+          );
         }
         for (const d of result.diagnostics) {
           if (d.severity === 'warning') {
-            this.addWarning(`模块 ${spec} 第 ${d.line} 行：${d.message}`, call.line, call.col, call.length);
+            this.addWarning(
+              `模块 ${spec} 第 ${d.line} 行：${d.message}`,
+              call.line,
+              call.col,
+              call.length,
+              d.file ?? resolved,
+            );
           }
         }
         for (const text of sub.prints) {

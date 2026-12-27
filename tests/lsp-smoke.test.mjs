@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -422,5 +424,87 @@ test('EXCL LSP: variable completion shows inferred and declared types', async ()
     assert.ok(hover.contents.value.includes('number'), JSON.stringify(hover));
   } finally {
     await client.close();
+  }
+});
+
+test('EXCL LSP: #include semantic highlighting and cross-file diagnostics', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-inc-'));
+  const client = await setup();
+  try {
+    const libPath = path.join(dir, 'lib.excl');
+    const mainPath = path.join(dir, 'main.excl');
+    fs.writeFileSync(libPath, 'me\n', 'utf8');
+    fs.writeFileSync(mainPath, '#include "lib.excl"\nme you\n', 'utf8');
+    const uri = pathToFileURL(mainPath).href;
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text: fs.readFileSync(mainPath, 'utf8') },
+    });
+    await wait;
+    const legend = client.initializeResult.capabilities.semanticTokensProvider.legend.tokenTypes;
+    const tokens = await client.request('textDocument/semanticTokens/full', { textDocument: { uri } });
+    const decoded = decodeSemanticTokens(tokens, legend);
+    const includeTok = decoded.find((t) => t.line === 0 && t.character === 0);
+    assert.ok(includeTok, JSON.stringify(decoded));
+    assert.equal(includeTok.length, 8);
+    assert.equal(includeTok.type, 'keyword');
+    assert.ok(!decoded.some((t) => t.line === 0 && t.character === 1 && t.type !== 'keyword'));
+
+    // 模块函数内部运行时错误归属到 lib.excl，而不是冒泡成 main.excl 的行号。
+    const libErrPath = path.join(dir, 'badlib.excl');
+    const mainErrPath = path.join(dir, 'mainerr.excl');
+    const libErrText = 'f=fn(x:number {\n  error("boom")\n})\nreturn({ f=$f })\n';
+    fs.writeFileSync(libErrPath, libErrText, 'utf8');
+    fs.writeFileSync(mainErrPath, 'lib=require("badlib.excl")\n$lib.f(1)\n', 'utf8');
+    const mainUri = pathToFileURL(mainErrPath).href;
+    const libUri = pathToFileURL(libErrPath).href;
+    const waitMain = client.waitDiagnostics(mainUri);
+    const waitLib = client.waitDiagnostics(libUri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: mainUri, languageId: 'excl', version: 1, text: fs.readFileSync(mainErrPath, 'utf8') },
+    });
+    const mainDiags = await waitMain;
+    const libDiags = await waitLib;
+    assert.deepEqual(mainDiags, []);
+    assert.ok(libDiags.some((d) => d.message === 'boom'), JSON.stringify(libDiags));
+    const boom = libDiags.find((d) => d.message === 'boom');
+    assert.equal(boom.range.start.line, 1);
+    assert.equal(boom.range.start.character, 2);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EXCL LSP: workspace/willRenameFiles updates require and #include paths', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-rename-'));
+  const client = await setup();
+  try {
+    fs.mkdirSync(path.join(dir, 'sub'));
+    const mainPath = path.join(dir, 'main.excl');
+    const libOld = path.join(dir, 'lib.excl');
+    const modOld = path.join(dir, 'sub', 'mod.excl');
+    const mainText = '#include "lib.excl"\nneed=require("sub/mod.excl")\n';
+    fs.writeFileSync(mainPath, mainText, 'utf8');
+    fs.writeFileSync(libOld, 'me\n', 'utf8');
+    fs.writeFileSync(modOld, 'you\n', 'utf8');
+    const mainUri = pathToFileURL(mainPath).href;
+    const wait = client.waitDiagnostics(mainUri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: mainUri, languageId: 'excl', version: 1, text: mainText },
+    });
+    await wait;
+    const result = await client.request('workspace/willRenameFiles', {
+      files: [
+        { oldUri: pathToFileURL(libOld).href, newUri: pathToFileURL(path.join(dir, 'lib2.excl')).href },
+        { oldUri: pathToFileURL(modOld).href, newUri: pathToFileURL(path.join(dir, 'sub', 'mod2.excl')).href },
+      ],
+    });
+    assert.ok(result && result.changes && result.changes[mainUri], JSON.stringify(result));
+    const edits = result.changes[mainUri];
+    assert.deepEqual(edits.map((e) => e.newText).sort(), ['lib2.excl', 'sub/mod2.excl']);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

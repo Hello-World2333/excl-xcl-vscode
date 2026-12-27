@@ -565,12 +565,14 @@ interface PreviewDiagnostic {
   severity?: string;
   line?: number;
   col?: number;
+  file?: string;
   message?: string;
 }
 
 interface PreviewPayload {
   fileName?: string;
   languageId?: string;
+  locked?: boolean;
   xcl?: string;
   svg?: string;
   renderError?: string;
@@ -641,7 +643,8 @@ function renderPreview(): void {
     const fileName = payload.fileName || '';
     const languageId = payload.languageId || '';
     const langLabel = languageId === 'excl' ? 'EXCL → XCL' : languageId === 'xcl' ? 'XCL' : '';
-    fileEl.textContent = fileName ? `${fileName}${langLabel ? ` · ${langLabel}` : ''}` : '等待打开 .excl 或 .xcl 文件…';
+    const lockLabel = payload.locked ? ' · 已锁定' : '';
+    fileEl.textContent = fileName ? `${fileName}${langLabel ? ` · ${langLabel}` : ''}${lockLabel}` : '等待打开 .excl 或 .xcl 文件…';
 
     const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics : [];
     const renderWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
@@ -671,9 +674,10 @@ function renderPreview(): void {
           const severity = item.severity === 'error' ? 'error' : 'warning';
           const line = item.line ?? 1;
           const col = item.col ?? 1;
+          const localLabel = item.file ? `${escapeHtml(item.file)}:${line}:${col}` : `${line}:${col}`;
           return `<li class="diag-item ${severity}">
             <span class="badge ${severity === 'error' ? 'error-badge' : 'warn-badge'}">${severity === 'error' ? '错误' : '警告'}</span>
-            <span class="diag-loc">${line}:${col}</span>
+            <span class="diag-loc">${localLabel}</span>
             <span class="diag-message">${escapeHtml(item.message ?? '')}</span>
           </li>`;
         }),

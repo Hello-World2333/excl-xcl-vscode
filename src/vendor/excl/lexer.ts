@@ -225,6 +225,16 @@ export function lex(source: string): LexResult {
       continue;
     }
 
+    // #include 指令：编译器在词法前展开；这里保留一个记号用于 LSP/语法高亮识别。
+    if (ch === '#' && /^#include\b/.test(source.slice(i))) {
+      const startLine = line;
+      const startCol = col;
+      const raw = '#include';
+      tokens.push({ type: 'ident', value: raw, raw, line: startLine, col: startCol });
+      advance(raw.length);
+      continue;
+    }
+
     if (ch === '"') {
       const startLine = line;
       const startCol = col;

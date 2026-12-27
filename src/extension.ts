@@ -205,7 +205,7 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
         await vscode.env.clipboard.writeText(message.text);
         void vscode.window.showInformationMessage('已复制到剪贴板。');
       } else if (mode === 'preview' && (message.type === 'preview.ready' || message.type === 'preview.refresh')) {
-        updatePreview();
+        void updatePreview();
       } else if (message.type === 'xwiki.search') {
         const requestId = typeof message.requestId === 'number' ? message.requestId : 0;
         try {
@@ -282,28 +282,64 @@ function schedulePreview(delay = 120): void {
   if (previewTimer) clearTimeout(previewTimer);
   previewTimer = setTimeout(() => {
     previewTimer = undefined;
-    updatePreview();
+    void updatePreview();
   }, delay);
 }
 
-function updatePreview(): void {
+function lockedPreviewPath(): string {
+  const config = vscode.workspace.getConfiguration('exclXcl');
+  return (config.get<string>('preview.lockedFile', '') || '').trim();
+}
+
+function lockedPreviewUri(): vscode.Uri | null {
+  const raw = lockedPreviewPath();
+  if (!raw) return null;
+  if (path.isAbsolute(raw)) return vscode.Uri.file(raw);
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  for (const folder of folders) {
+    if (folder.uri.scheme !== 'file') continue;
+    const candidate = vscode.Uri.file(path.resolve(folder.uri.fsPath, raw));
+    if (fs.existsSync(candidate.fsPath)) return candidate;
+  }
+  if (folders.length > 0 && folders[0].uri.scheme === 'file') {
+    return vscode.Uri.file(path.resolve(folders[0].uri.fsPath, raw));
+  }
+  return vscode.Uri.file(path.resolve(raw));
+}
+
+async function updatePreview(): Promise<void> {
   if (!previewPanel) return;
   const panel = previewPanel;
-  let document = previewTargetUri
-    ? vscode.workspace.textDocuments.find((item) => item.uri.toString() === previewTargetUri)
-    : undefined;
-  if (!document && vscode.window.activeTextEditor && isPreviewableDocument(vscode.window.activeTextEditor.document)) {
+  const locked = lockedPreviewUri();
+  let document: vscode.TextDocument | undefined;
+  if (locked) {
+    previewTargetUri = locked.toString();
+    document = vscode.workspace.textDocuments.find((item) => item.uri.toString() === previewTargetUri);
+    if (!document) {
+      try {
+        document = await vscode.workspace.openTextDocument(locked);
+      } catch {
+        document = undefined;
+      }
+    }
+  } else if (previewTargetUri) {
+    document = vscode.workspace.textDocuments.find((item) => item.uri.toString() === previewTargetUri);
+  }
+  if (!document && !locked && vscode.window.activeTextEditor && isPreviewableDocument(vscode.window.activeTextEditor.document)) {
     document = vscode.window.activeTextEditor.document;
   }
   if (!document || !isPreviewableDocument(document)) {
+    const detail = locked
+      ? `已锁定预览文件，但无法打开：${path.basename(locked.fsPath)}。请检查 exclXcl.preview.lockedFile 配置。`
+      : '请先打开 .excl 或 .xcl 文件；预览会自动跟随当前编辑器。';
     void panel.webview.postMessage({
       type: 'preview.update',
       payload: {
-        fileName: '',
+        fileName: locked ? path.basename(locked.fsPath) : '',
         languageId: '',
         xcl: '',
         svg: '',
-        renderError: '请先打开 .excl 或 .xcl 文件；预览会自动跟随当前编辑器。',
+        renderError: detail,
         diagnostics: [],
         prints: [],
         warnings: [],
@@ -313,24 +349,31 @@ function updatePreview(): void {
   }
 
   const text = document.getText();
+  const sourcePath = document.uri.scheme === 'file' ? document.uri.fsPath : undefined;
   let xcl = '';
   let renderError = '';
-  let diagnostics: { severity: string; line: number; col: number; message: string }[] = [];
+  let diagnostics: { severity: string; line: number; col: number; message: string; file?: string }[] = [];
   let prints: string[] = [];
   let warnings: string[] = [];
 
   if (document.languageId === 'excl') {
     const config = vscode.workspace.getConfiguration('exclXcl');
     const disableWarnings = config.get<boolean>('diagnostics.disableWarnings', false);
-    const sourcePath = document.uri.scheme === 'file' ? document.uri.fsPath : undefined;
     try {
       const result = compileExcl(text, { sourcePath, disableWarnings });
-      diagnostics = result.diagnostics.map((item) => ({
-        severity: item.severity,
-        line: item.line,
-        col: item.col,
-        message: item.message,
-      }));
+      diagnostics = result.diagnostics.map((item) => {
+        let file: string | undefined;
+        if (item.file && sourcePath && path.resolve(item.file) !== path.resolve(sourcePath)) {
+          file = path.basename(item.file);
+        }
+        return {
+          severity: item.severity,
+          line: item.line,
+          col: item.col,
+          message: item.message,
+          ...(file ? { file } : {}),
+        };
+      });
       prints = result.prints;
       const hasError = result.diagnostics.some((item) => item.severity === 'error');
       xcl = hasError ? '' : result.xcl;
@@ -362,11 +405,13 @@ function updatePreview(): void {
     }
   }
 
+  if (!previewPanel || previewPanel !== panel) return;
   void panel.webview.postMessage({
     type: 'preview.update',
     payload: {
       fileName: path.basename(document.fileName || document.uri.path),
       languageId: document.languageId,
+      locked: Boolean(locked),
       xcl,
       svg,
       renderError,
@@ -381,13 +426,13 @@ function openPreview(): void {
   const editor = vscode.window.activeTextEditor;
   if (previewPanel) {
     previewPanel.reveal(vscode.ViewColumn.Beside);
-    if (editor && isPreviewableDocument(editor.document)) {
+    if (!lockedPreviewUri() && editor && isPreviewableDocument(editor.document)) {
       previewTargetUri = editor.document.uri.toString();
     }
-    updatePreview();
+    void updatePreview();
     return;
   }
-  previewTargetUri = editor && isPreviewableDocument(editor.document) ? editor.document.uri.toString() : undefined;
+  previewTargetUri = !lockedPreviewUri() && editor && isPreviewableDocument(editor.document) ? editor.document.uri.toString() : undefined;
   const panel = vscode.window.createWebviewPanel(
     'exclXcl.preview',
     'EXCL/XCL 实时预览',
@@ -402,8 +447,9 @@ function openPreview(): void {
   panel.webview.html = htmlForWebview(panel.webview, 'preview', {});
   wirePanel(panel, 'preview', () => previewTargetUri);
   panel.onDidChangeViewState((event) => {
-    if (event.webviewPanel.visible) updatePreview();
+    if (event.webviewPanel.visible) void updatePreview();
   });
+  void updatePreview();
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -439,15 +485,30 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('exclXcl.searchXwikiGlyphs', openSearch),
     vscode.commands.registerCommand('exclXcl.openPreview', openPreview),
     vscode.workspace.onDidChangeTextDocument((event) => {
-      if (!previewPanel || event.document.uri.toString() !== previewTargetUri) return;
+      if (!previewPanel) return;
+      const locked = lockedPreviewUri();
+      if (locked) {
+        if (event.document.uri.toString() === locked.toString() && isPreviewableDocument(event.document)) {
+          schedulePreview();
+        }
+        return;
+      }
+      if (event.document.uri.toString() !== previewTargetUri) return;
       if (isPreviewableDocument(event.document)) schedulePreview();
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      if (!previewPanel || !editor || !isPreviewableDocument(editor.document)) return;
+      if (!previewPanel || lockedPreviewUri()) return;
+      if (!editor || !isPreviewableDocument(editor.document)) return;
       const uri = editor.document.uri.toString();
       if (uri !== previewTargetUri) {
         previewTargetUri = uri;
         schedulePreview(20);
+      }
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (!previewPanel) return;
+      if (event.affectsConfiguration('exclXcl.preview.lockedFile')) {
+        void updatePreview();
       }
     }),
   );
