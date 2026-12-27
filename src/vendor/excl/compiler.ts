@@ -1452,7 +1452,7 @@ export class Compiler {
   /** 编译期静态检查：记录所有出现过的函数字面量，用于对未调用函数也报告内部错误。 */
   private functionRecords: { expr: Extract<Expr, { kind: 'fn' }>; closure: Scope; sourcePath: string | null; typeBindings?: Map<string, TypeNode> }[] = [];
   private staticCheckedFns = new WeakSet<object>();
-  private warnedBareIdents = new WeakSet<object>();
+  private missingDollarIdents = new WeakSet<object>();
   /** #include 展开后的行号 → 原始文件/行号映射。 */
   private includeLineOrigins: IncludeLineOrigin[] = [];
   private includeDiagnosticCount = 0;
@@ -1636,9 +1636,33 @@ export class Compiler {
     return new CompileError(e instanceof Error ? e.message : String(e), line, col, length, this.currentFile ?? undefined);
   }
 
+  /** 递归检查报错节点内是否包含「裸写同名变量（疑似漏写 $）」的标识符。 */
+  private containsMissingDollarNode(node: unknown, seen = new Set<object>()): boolean {
+    if (!node || typeof node !== 'object') return false;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    if (this.missingDollarIdents.has(node)) return true;
+    if (Array.isArray(node)) {
+      return node.some((item) => this.containsMissingDollarNode(item, seen));
+    }
+    for (const value of Object.values(node as Record<string, unknown>)) {
+      if (value && typeof value === 'object' && this.containsMissingDollarNode(value, seen)) return true;
+    }
+    return false;
+  }
+
+  /** 当报错涉及类型 word 且报错表达式里确实有同名变量裸写时，附加漏写 $ 的提示。 */
+  private missingDollarHint(message: string, node?: unknown): string {
+    if (!node || message.includes('是否忘记')) return message;
+    if (!/\bword\b/.test(message)) return message;
+    if (!this.containsMissingDollarNode(node)) return message;
+    return `${message}（是否忘记 "$" ？）`;
+  }
+
   fail(message: string, node?: SourceLoc): never {
+    const fullMessage = this.missingDollarHint(message, node);
     throw new CompileError(
-      message,
+      fullMessage,
       node?.line,
       node?.col,
       Math.max(1, node?.length ?? 1),
@@ -1695,6 +1719,7 @@ export class Compiler {
     const col = node.col ?? 1;
     const length = Math.max(1, node.length ?? 1);
     const diagFile = file ?? undefined;
+    const fullMessage = this.missingDollarHint(message, node);
     if (
       this.diagnostics.some(
         (d) =>
@@ -1702,12 +1727,12 @@ export class Compiler {
           d.line === line &&
           d.col === col &&
           (d.file ?? undefined) === diagFile &&
-          d.message === message,
+          d.message === fullMessage,
       )
     ) {
       return;
     }
-    this.addDiagnostic(message, line, col, 'error', length, diagFile);
+    this.addDiagnostic(fullMessage, line, col, 'error', length, diagFile);
   }
 
   staticWarn(message: string, node: SourceLoc, file: string | null): void {
@@ -2124,11 +2149,7 @@ export class Compiler {
       case 'ident': {
         const found = this.staticLookup(env, expr.name);
         if (found && !BUILTINS.has(expr.name)) {
-          this.staticWarn(
-            `裸写 ${expr.name} 会作为文字处理；已存在同名变量，引用变量请写 $${expr.name}（是否漏写了 $？若本意就是输出文字可忽略）`,
-            expr,
-            file,
-          );
+          this.missingDollarIdents.add(expr);
         }
         if (BUILTINS.has(expr.name)) {
           return { type: this.staticPrimType('function'), builtin: expr.name };
@@ -3062,14 +3083,6 @@ export class Compiler {
   executeTopStmt(stmt: Stmt, scope: Scope): void {
     switch (stmt.kind) {
       case 'word':
-        if (scope.lookup(stmt.name)) {
-          this.addWarning(
-            `变量 ${stmt.name} 已定义；顶层裸写 ${stmt.name} 会作为 XCL 文字输出，引用变量请写 $${stmt.name}（是否漏写了 $？若本意就是输出文字可忽略）`,
-            stmt.line,
-            stmt.col,
-            stmt.length ?? stmt.name.length,
-          );
-        }
         this.pushOutput({
           kind: 'word',
           text: stmt.name,
@@ -3302,15 +3315,10 @@ export class Compiler {
         break;
       case 'ident': {
         // 裸标识符在值位置始终是 XCL 词字面量（内建函数名除外）；读取变量必须写 $name。
+        // 正常输出时不打扰；若后续因此触发类型报错，会在错误消息里提示可能漏写 $。
         const binding = scope.lookup(expr.name);
-        if (binding && !BUILTINS.has(expr.name) && !this.warnedBareIdents.has(expr)) {
-          this.warnedBareIdents.add(expr);
-          this.addWarning(
-            `裸写 ${expr.name} 会作为文字处理；已存在同名变量，引用变量请写 $${expr.name}（是否漏写了 $？若本意就是输出文字可忽略）`,
-            expr.line,
-            expr.col,
-            expr.length ?? expr.name.length,
-          );
+        if (binding && !BUILTINS.has(expr.name)) {
+          this.missingDollarIdents.add(expr);
         }
         if (BUILTINS.has(expr.name)) {
           // 内建函数是一等函数值：既可以 return(...) 直接调用，也可以 r=return / r(x)。

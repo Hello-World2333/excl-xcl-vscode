@@ -648,3 +648,25 @@ test('EXCL LSP: diagnostics after #include keep original source line numbers', a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('EXCL LSP: bare variable-like words are silent and forget-$ errors include a hint', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-forget-dollar.excl').href;
+    const text = 'WIDTH:number=13\nprint(WIDTH)\nprint(getLength(WIDTH))\n';
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    const diagnostics = await wait;
+    assert.ok(!diagnostics.some((d) => d.severity === 1 && d.range.start.line === 1), JSON.stringify(diagnostics));
+    assert.ok(!diagnostics.some((d) => d.message.includes('裸写')), JSON.stringify(diagnostics));
+    const error = diagnostics.find((d) => d.message.startsWith('getLength 需要'));
+    assert.ok(error, JSON.stringify(diagnostics));
+    assert.equal(error.severity, 1);
+    assert.equal(error.range.start.line, 2);
+    assert.ok(error.message.includes('是否忘记 "$" ？'), error.message);
+  } finally {
+    await client.close();
+  }
+});
