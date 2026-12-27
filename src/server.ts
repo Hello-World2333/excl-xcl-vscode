@@ -222,6 +222,480 @@ interface ExclSymbol {
   endOffset: number;
   line: number;
   detail: string;
+  /** 推断或显式声明的类型文本（变量/参数）。 */
+  type?: string;
+  /** 函数字面量的签名文本（如 fn(a:number b:string)）。 */
+  signature?: string;
+}
+
+function rawTokenText(token: Token): string {
+  return token.raw ?? token.value;
+}
+
+function tokenAdjacentTokens(a: Token | undefined, b: Token | undefined): boolean {
+  return Boolean(a && b && a.line === b.line && a.col + rawTokenText(a).length === b.col);
+}
+
+function isPunctTokenValue(token: Token | undefined, value: string): boolean {
+  return Boolean(token && token.type === 'punct' && token.value === value);
+}
+
+function sliceTokenRange(text: string, tokens: Token[], from: number, to: number): string {
+  if (from >= to || !tokens[from] || !tokens[to - 1]) return '';
+  const start = tokens[from].col - 1;
+  const last = tokens[to - 1];
+  const end = last.col - 1 + rawTokenText(last).length;
+  return text.slice(start, end);
+}
+
+function normalizeTypeDisplay(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+function stripOuterParens(typeText: string): string {
+  let text = typeText.trim();
+  while (text.startsWith('(') && text.endsWith(')')) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < text.length; i += 1) {
+      if (text[i] === '(') depth += 1;
+      else if (text[i] === ')') {
+        depth -= 1;
+        if (depth === 0 && i < text.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll) break;
+    text = text.slice(1, -1).trim();
+  }
+  return text;
+}
+
+function arrayTypeOfElem(elemType: string): string {
+  const elem = elemType.trim();
+  if (!elem) return 'any[]';
+  const needsParens = elem.includes('|') && !(elem.startsWith('(') && elem.endsWith(')'));
+  return `${needsParens ? `(${elem})` : elem}[]`;
+}
+
+function arrayElemTypeOf(typeText: string | undefined): string | undefined {
+  if (!typeText) return undefined;
+  const text = stripOuterParens(typeText);
+  if (text.endsWith('[]')) return stripOuterParens(text.slice(0, -2));
+  const generic = /^Array<(.+)>$/.exec(text);
+  if (generic) return generic[1].trim();
+  const fixed = /^(.*)\[\d+\]$/.exec(text);
+  if (fixed) return stripOuterParens(fixed[1]);
+  return undefined;
+}
+
+function objectFieldTypeOf(typeText: string | undefined, key: string): string | undefined {
+  if (!typeText) return undefined;
+  const text = stripOuterParens(typeText);
+  if (!text.startsWith('{') || !text.endsWith('}')) return undefined;
+  const tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  let i = 1;
+  while (i < tokens.length - 1) {
+    const keyToken = tokens[i];
+    if (keyToken.type !== 'ident' && keyToken.type !== 'string') {
+      i += 1;
+      continue;
+    }
+    const colon = tokens[i + 1];
+    if (!colon || colon.type !== 'punct' || colon.value !== ':') {
+      i += 1;
+      continue;
+    }
+    const typeEnd = scanExclTypeExpr(tokens, i + 2);
+    if (typeEnd < 0) break;
+    if (keyToken.value === key) return normalizeTypeDisplay(sliceTokenRange(text, tokens, i + 2, typeEnd));
+    i = typeEnd;
+  }
+  return undefined;
+}
+
+function splitTopLevelExprs(text: string): string[] {
+  const tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  if (tokens.length === 0) return [];
+  const parts: string[] = [];
+  let start = tokens[0];
+  let prev = tokens[0];
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  const flush = () => {
+    const s = start.col - 1;
+    const e = prev.col - 1 + rawTokenText(prev).length;
+    const part = text.slice(s, e).trim();
+    if (part) parts.push(part);
+  };
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (i > 0) {
+      const separated = token.line !== prev.line || token.col > prev.col + rawTokenText(prev).length;
+      if (separated && paren === 0 && bracket === 0 && brace === 0) {
+        flush();
+        start = token;
+      }
+    }
+    if (token.type === 'punct') {
+      if (token.value === '(') paren += 1;
+      else if (token.value === ')') paren = Math.max(0, paren - 1);
+      else if (token.value === '[') bracket += 1;
+      else if (token.value === ']') bracket = Math.max(0, bracket - 1);
+      else if (token.value === '{') brace += 1;
+      else if (token.value === '}') brace = Math.max(0, brace - 1);
+    }
+    prev = token;
+  }
+  flush();
+  return parts;
+}
+
+interface ParsedFnInfo {
+  signature: string;
+  params: { name: string; typeText: string }[];
+}
+
+function parseFnLiteralInfo(text: string): ParsedFnInfo | null {
+  const tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  if (tokens.length === 0 || tokens[0].type !== 'ident' || tokens[0].value !== 'fn') return null;
+  let i = 1;
+  let genericText = '';
+  if (isPunctTokenValue(tokens[i], '<') && tokenAdjacentTokens(tokens[0], tokens[i])) {
+    let depth = 0;
+    let close = -1;
+    for (let j = i; j < tokens.length; j += 1) {
+      if (isPunctTokenValue(tokens[j], '<')) depth += 1;
+      else if (isPunctTokenValue(tokens[j], '>')) {
+        depth -= 1;
+        if (depth === 0) {
+          close = j;
+          break;
+        }
+      }
+    }
+    if (close < 0) return null;
+    genericText = normalizeTypeDisplay(sliceTokenRange(text, tokens, i + 1, close));
+    i = close + 1;
+  }
+  if (!isPunctTokenValue(tokens[i], '(')) return null;
+  const open = i;
+  let depth = 0;
+  let braceIndex = -1;
+  for (let j = open; j < tokens.length; j += 1) {
+    if (isPunctTokenValue(tokens[j], '(')) depth += 1;
+    else if (isPunctTokenValue(tokens[j], ')')) {
+      depth -= 1;
+      if (depth === 0) break;
+    } else if (depth === 1 && isPunctTokenValue(tokens[j], '{')) {
+      braceIndex = j;
+      break;
+    }
+  }
+  const paramsEnd = braceIndex >= 0 ? braceIndex : tokens.length;
+  const paramsText = normalizeTypeDisplay(
+    sliceTokenRange(text, tokens, open + 1, paramsEnd),
+  );
+  const params: { name: string; typeText: string }[] = [];
+  let j = open + 1;
+  while (j < paramsEnd) {
+    const nameTok = tokens[j];
+    const colon = tokens[j + 1];
+    if (
+      nameTok.type === 'ident' &&
+      colon &&
+      colon.type === 'punct' &&
+      colon.value === ':' &&
+      tokenAdjacentTokens(nameTok, colon)
+    ) {
+      const typeEnd = scanExclTypeExpr(tokens, j + 2);
+      if (typeEnd > j + 2) {
+        params.push({
+          name: nameTok.value,
+          typeText: normalizeTypeDisplay(sliceTokenRange(text, tokens, j + 2, typeEnd)),
+        });
+        j = typeEnd;
+        // 跳过可选的默认值 =expr（直到下一个参数名）
+        if (isPunctTokenValue(tokens[j], '=')) {
+          j += 1;
+          let d = 0;
+          while (j < paramsEnd) {
+            const t = tokens[j];
+            const next = tokens[j + 1];
+            if (
+              d === 0 &&
+              t.type === 'ident' &&
+              next &&
+              next.type === 'punct' &&
+              next.value === ':' &&
+              tokenAdjacentTokens(t, next)
+            ) {
+              break;
+            }
+            if (t.type === 'punct') {
+              if (t.value === '(' || t.value === '[' || t.value === '{') d += 1;
+              else if (t.value === ')' || t.value === ']' || t.value === '}') d = Math.max(0, d - 1);
+            }
+            j += 1;
+          }
+        }
+        continue;
+      }
+    }
+    j += 1;
+  }
+  const signature = `fn${genericText ? `<${genericText}>` : ''}(${paramsText})`;
+  return { signature, params };
+}
+
+const EXCL_BOOL_RETURN_BUILTINS = new Set([
+  'lt', 'gt', 'le', 'ge', 'eq', 'ne', 'not', 'and', 'or', 'nand', 'nor', 'xor', 'xnor',
+  'toBool', 'contains', 'has', 'del', 'isAssignable',
+]);
+const EXCL_STRING_RETURN_BUILTINS = new Set(['toString', 'typeof', 'replace', 'upper', 'lower', 'trim']);
+const EXCL_WORD_RETURN_BUILTINS = new Set([
+  'toWord', 'exp', 'word', 'line', ...EXCL_BIN_OPS, ...EXCL_UN_OPS,
+]);
+
+function inferExclExprType(
+  expr: string,
+  known: Map<string, ExclSymbol>,
+  depth = 0,
+): string {
+  if (depth > 6) return 'any';
+  const trimmed = expr.trim();
+  if (!trimmed) return 'any';
+  const tokens = lex(trimmed).tokens.filter((token) => token.type !== 'eof');
+  if (tokens.length === 0) return 'any';
+
+  // fn 字面量
+  if (tokens[0].type === 'ident' && tokens[0].value === 'fn') {
+    return parseFnLiteralInfo(trimmed)?.signature ?? 'function';
+  }
+
+  // 顶层圆括号包裹
+  if (isPunctTokenValue(tokens[0], '(')) {
+    let depthP = 0;
+    let close = -1;
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (isPunctTokenValue(tokens[i], '(')) depthP += 1;
+      else if (isPunctTokenValue(tokens[i], ')')) {
+        depthP -= 1;
+        if (depthP === 0) {
+          close = i;
+          break;
+        }
+      }
+    }
+    if (close === tokens.length - 1) {
+      return inferExclExprType(sliceTokenRange(trimmed, tokens, 1, close), known, depth + 1);
+    }
+  }
+
+  // 字面量
+  if (tokens.length === 1) {
+    const t = tokens[0];
+    if (t.type === 'number') return 'number';
+    if (t.type === 'string') return 'string';
+    if (t.type === 'ident') {
+      if (t.value === 'true' || t.value === 'false') return 'bool';
+      if (t.value === 'newline') return 'word';
+      const symbol = known.get(t.value);
+      if (symbol) {
+        if (symbol.kind === 'variable' || symbol.kind === 'parameter') return symbol.type ?? 'any';
+        if (symbol.kind === 'function') return 'function';
+      }
+      return 'word';
+    }
+    if (t.type === 'punct' && t.value === '-') return 'null';
+  }
+
+  // 数组字面量
+  if (isPunctTokenValue(tokens[0], '[') && isPunctTokenValue(tokens[tokens.length - 1], ']')) {
+    const inner = sliceTokenRange(trimmed, tokens, 1, tokens.length - 1);
+    const parts = splitTopLevelExprs(inner);
+    if (parts.length === 0) return 'any[]';
+    const elemTypes = parts.map((part) => inferExclExprType(part, known, depth + 1));
+    const first = elemTypes[0];
+    return arrayTypeOfElem(elemTypes.every((type) => type === first) ? first : 'any');
+  }
+
+  // 对象字面量
+  if (isPunctTokenValue(tokens[0], '{') && isPunctTokenValue(tokens[tokens.length - 1], '}')) {
+    const inner = sliceTokenRange(trimmed, tokens, 1, tokens.length - 1);
+    const fields = splitTopLevelExprs(inner)
+      .map((part) => {
+        const eq = part.indexOf('=');
+        if (eq <= 0) return null;
+        let key = part.slice(0, eq).trim();
+        if (key.startsWith('"') && key.endsWith('"')) {
+          try {
+            key = JSON.parse(key) as string;
+          } catch {
+            key = key.slice(1, -1);
+          }
+        }
+        const valueText = part.slice(eq + 1).trim();
+        return { key, typeText: inferExclExprType(valueText, known, depth + 1) };
+      })
+      .filter((entry): entry is { key: string; typeText: string } => entry !== null);
+    if (fields.length === 0) return 'object';
+    return `{${fields.map((field) => `${field.key}:${field.typeText}`).join(' ')}}`;
+  }
+
+  // $变量、$@、$?、成员访问和下标
+  if (isPunctTokenValue(tokens[0], '$')) {
+    if (isPunctTokenValue(tokens[1], '@') || isPunctTokenValue(tokens[1], '?')) {
+      return 'any[]';
+    }
+    if (tokens[1]?.type === 'ident') {
+      let typeText: string | undefined;
+      const symbol = known.get(tokens[1].value);
+      if (symbol) {
+        if (symbol.kind === 'variable' || symbol.kind === 'parameter') typeText = symbol.type;
+        else if (symbol.kind === 'function') typeText = 'function';
+      }
+      let i = 2;
+      while (i < tokens.length && typeText) {
+        if (isPunctTokenValue(tokens[i], '.') && tokens[i + 1]?.type === 'ident') {
+          typeText = objectFieldTypeOf(typeText, tokens[i + 1].value) ?? 'any';
+          i += 2;
+          continue;
+        }
+        if (isPunctTokenValue(tokens[i], '[')) {
+          let d = 1;
+          let end = i + 1;
+          while (end < tokens.length && d > 0) {
+            if (isPunctTokenValue(tokens[end], '[')) d += 1;
+            else if (isPunctTokenValue(tokens[end], ']')) d -= 1;
+            end += 1;
+          }
+          if (end <= tokens.length) {
+            const indexText = sliceTokenRange(trimmed, tokens, i + 1, end - 1).trim();
+            if (indexText.startsWith('"')) {
+              typeText = objectFieldTypeOf(typeText, indexText.slice(1, -1)) ?? 'any';
+            } else {
+              typeText = arrayElemTypeOf(typeText) ?? 'any';
+            }
+            i = end;
+            continue;
+          }
+        }
+        break;
+      }
+      if (typeText) return typeText;
+    }
+    return 'any';
+  }
+
+  // 函数调用 / 泛型调用
+  if (tokens[0].type === 'ident') {
+    const name = tokens[0].value;
+    let i = 1;
+    let typeArgText: string | undefined;
+    if (isPunctTokenValue(tokens[i], '<') && tokenAdjacentTokens(tokens[0], tokens[i])) {
+      let d = 0;
+      let close = -1;
+      for (let j = i; j < tokens.length; j += 1) {
+        if (isPunctTokenValue(tokens[j], '<')) d += 1;
+        else if (isPunctTokenValue(tokens[j], '>')) {
+          d -= 1;
+          if (d === 0) {
+            close = j;
+            break;
+          }
+        }
+      }
+      if (close > 0) {
+        typeArgText = normalizeTypeDisplay(sliceTokenRange(trimmed, tokens, i + 1, close));
+        i = close + 1;
+      }
+    }
+    if (isPunctTokenValue(tokens[i], '(')) {
+      // 找匹配的右括号
+      let d = 0;
+      let close = -1;
+      for (let j = i; j < tokens.length; j += 1) {
+        if (isPunctTokenValue(tokens[j], '(')) d += 1;
+        else if (isPunctTokenValue(tokens[j], ')')) {
+          d -= 1;
+          if (d === 0) {
+            close = j;
+            break;
+          }
+        }
+      }
+      const inner = close > i ? sliceTokenRange(trimmed, tokens, i + 1, close) : '';
+      const args = splitTopLevelExprs(inner);
+      if (name === 'cast') return typeArgText ?? 'any';
+      if (name === 'add') {
+        const a = args[0] ? inferExclExprType(args[0], known, depth + 1) : 'any';
+        const b = args[1] ? inferExclExprType(args[1], known, depth + 1) : 'any';
+        if (a === 'string' && b === 'string') return 'string';
+        if (a === 'number' && b === 'number') return 'number';
+        return 'number|string';
+      }
+      if (name === 'pack' || name === 'join') {
+        if (name === 'pack' && args.length === 0) return 'any[]';
+        const types = args.flatMap((arg) => {
+          const t = inferExclExprType(arg, known, depth + 1);
+          if (name === 'join') {
+            const elem = arrayElemTypeOf(t);
+            if (elem) return [elem];
+          }
+          return [t];
+        });
+        const first = types[0] ?? 'any';
+        return arrayTypeOfElem(types.every((type) => type === first) ? first : 'any');
+      }
+      if (name === 'slice' || name === 'push' || name === 'set') {
+        return args[0] ? inferExclExprType(args[0], known, depth + 1) : 'any';
+      }
+      if (name === 'get') {
+        const target = args[0] ? inferExclExprType(args[0], known, depth + 1) : 'any';
+        const elem = arrayElemTypeOf(target);
+        if (elem) return elem;
+        const keyArg = args[1]?.trim() ?? '';
+        if (keyArg.startsWith('"') && keyArg.endsWith('"')) {
+          const field = objectFieldTypeOf(target, keyArg.slice(1, -1));
+          if (field) return field;
+        }
+        if (target === 'string') return 'string';
+        return 'any';
+      }
+      if (name === 'keys' || name === 'getKeys') {
+        const target = args[0] ? inferExclExprType(args[0], known, depth + 1) : 'any';
+        return arrayElemTypeOf(target) ? 'number[]' : target === 'object' || target.startsWith('{') ? 'string[]' : 'string[]|number[]';
+      }
+      if (name === 'values') {
+        const target = args[0] ? inferExclExprType(args[0], known, depth + 1) : 'any';
+        return arrayElemTypeOf(target) ? target : 'any[]';
+      }
+      if (name === 'range') return 'number[]';
+      if (name === 'split') return 'string[]';
+      if (name === 'merge') return 'object';
+      if (name === 'sub' || name === 'mul' || name === 'div' || name === 'mod' ||
+          name === 'abs' || name === 'floor' || name === 'ceil' || name === 'round' ||
+          name === 'getLength' || name === 'indexOf') return 'number';
+      if (EXCL_STRING_RETURN_BUILTINS.has(name)) return 'string';
+      if (EXCL_WORD_RETURN_BUILTINS.has(name)) return 'word';
+      if (EXCL_BOOL_RETURN_BUILTINS.has(name)) return 'bool';
+      if (name === 'print' || name === 'error' || name === 'require' || name === 'return') return 'any';
+      return 'any';
+    }
+    // 裸标识符（可能引用已声明变量，否则为 XCL 词）
+    const symbol = known.get(name);
+    if (symbol) {
+      if (symbol.kind === 'variable' || symbol.kind === 'parameter') return symbol.type ?? 'any';
+      if (symbol.kind === 'function') return 'function';
+    }
+    return 'word';
+  }
+
+  return 'any';
 }
 
 function lineStartsOf(text: string): number[] {
@@ -234,11 +708,30 @@ function lineStartsOf(text: string): number[] {
 
 function collectExclSymbols(text: string): ExclSymbol[] {
   const symbols: ExclSymbol[] = [];
+  const known = new Map<string, ExclSymbol>();
   const lines = text.split('\n');
   let lineStart = 0;
-  const add = (name: string, kind: ExclSymbol['kind'], index: number, line: number, detail = '') => {
+  const add = (
+    name: string,
+    kind: ExclSymbol['kind'],
+    index: number,
+    line: number,
+    detail = '',
+    extra: Pick<ExclSymbol, 'type' | 'signature'> = {},
+  ) => {
     const offset = lineStart + index;
-    symbols.push({ name, kind, offset, endOffset: offset + name.length, line, detail });
+    const symbol: ExclSymbol = {
+      name,
+      kind,
+      offset,
+      endOffset: offset + name.length,
+      line,
+      detail,
+      ...extra,
+    };
+    symbols.push(symbol);
+    if (!known.has(name)) known.set(name, symbol);
+    return symbol;
   };
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
     const line = lines[lineIndex];
@@ -257,48 +750,106 @@ function collectExclSymbols(text: string): ExclSymbol[] {
       add(name, 'type', nameIndex, lineNo, `type<${typeMatch[1].trim()}>`);
     }
 
-    // 行首的变量/函数声明：name=..., name:=..., name:Type=..., name:Type
+    // 行首的变量/函数声明：name=..., name:=..., name:Type=..., name:Type:=..., name:Type
     const assign =
-      /^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?::([^=\n]*))?=(?!=)|:=)/.exec(line) ??
-      /^(\s*)([A-Za-z_][A-Za-z0-9_]*):([^=\n]*)$/.exec(line);
+      /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(?::([^=\n]+?))?(:=|=|$)/.exec(line);
     if (assign) {
       const name = assign[2];
       const nameIndex = line.indexOf(name, assign[1].length);
-      const typeText = (assign[3] ?? '').trim();
-      const afterEq = line.slice(line.indexOf('=', assign[0].length - 1) + 1);
-      const isFunction = /\bfn\s*(?:<[^>]*>\s*)?\(/.test(afterEq) || /^\s*fn\b/.test(afterEq);
-      const detail = isFunction
-        ? `函数${typeText ? `: ${typeText}` : ''}`
-        : `变量${typeText ? `: ${typeText}` : ''}`;
-      add(name, isFunction ? 'function' : 'variable', nameIndex, lineNo, detail);
+      const op = assign[4] ?? '';
+      const explicitType = assign[3] ? normalizeTypeDisplay(assign[3]) : '';
+      const rhs = op === '=' || op === ':=' ? line.slice(assign[0].length) : '';
+      const trimmedRhs = rhs.trimStart();
+      const fnInfo = trimmedRhs.startsWith('fn') ? parseFnLiteralInfo(trimmedRhs) : null;
+      if (fnInfo) {
+        add(
+          name,
+          'function',
+          nameIndex,
+          lineNo,
+          `函数: ${fnInfo.signature}`,
+          { type: 'function', signature: fnInfo.signature },
+        );
+      } else {
+        const inferred = explicitType || (trimmedRhs ? inferExclExprType(rhs, known) : '');
+        const typeText = inferred || '';
+        add(
+          name,
+          'variable',
+          nameIndex,
+          lineNo,
+          typeText ? `变量: ${typeText}` : '变量',
+          { type: typeText || undefined },
+        );
+      }
     }
 
     // 函数参数：fn(a:Type b:Type=default { ... })
-    const fnRegex = /\bfn\s*(?:<[^>]*>\s*)?\(/g;
-    let fnMatch: RegExpExecArray | null;
-    while ((fnMatch = fnRegex.exec(line)) !== null) {
-      const open = fnMatch.index + fnMatch[0].length - 1;
-      let depth = 0;
-      let close = open;
-      for (let i = open; i < line.length; i++) {
-        if (line[i] === '(') depth++;
-        else if (line[i] === ')') {
-          depth--;
-          if (depth === 0) {
-            close = i;
-            break;
+    const lineTokens = lex(line).tokens.filter((token) => token.type !== 'eof');
+    for (let ti = 0; ti < lineTokens.length; ti += 1) {
+      const tok = lineTokens[ti];
+      if (tok.type !== 'ident' || tok.value !== 'fn') continue;
+      let openIndex = ti + 1;
+      if (isPunctTokenValue(lineTokens[openIndex], '<') && tokenAdjacentTokens(tok, lineTokens[openIndex])) {
+        const after = skipGenericArgs(lineTokens, openIndex);
+        if (after < 0) continue;
+        openIndex = after;
+      }
+      const openTok = lineTokens[openIndex];
+      if (!isPunctTokenValue(openTok, '(') || !tokenAdjacentTokens(lineTokens[openIndex - 1], openTok)) continue;
+      let j = openIndex + 1;
+      let depth = 1;
+      while (j < lineTokens.length && depth > 0) {
+        const cur = lineTokens[j];
+        if (cur.type === 'punct' && cur.value === '{' && depth === 1) break;
+        if (cur.type === 'punct' && cur.value === '(') {
+          depth += 1;
+          j += 1;
+          continue;
+        }
+        if (cur.type === 'punct' && cur.value === ')') {
+          depth -= 1;
+          j += 1;
+          continue;
+        }
+        if (cur.type === 'ident' && depth === 1) {
+          const colon = lineTokens[j + 1];
+          if (colon && colon.type === 'punct' && colon.value === ':' && tokenAdjacentTokens(cur, colon)) {
+            const typeEnd = scanExclTypeExpr(lineTokens, j + 2);
+            if (typeEnd > j + 2) {
+              const typeText = normalizeTypeDisplay(sliceTokenRange(line, lineTokens, j + 2, typeEnd));
+              add(cur.value, 'parameter', cur.col - 1, lineNo, `参数: ${typeText}`, { type: typeText });
+              j = typeEnd;
+              if (isPunctTokenValue(lineTokens[j], '=')) {
+                j += 1;
+                let d = 0;
+                while (j < lineTokens.length) {
+                  const t = lineTokens[j];
+                  const next = lineTokens[j + 1];
+                  if (
+                    d === 0 &&
+                    depth === 1 &&
+                    t.type === 'ident' &&
+                    next &&
+                    next.type === 'punct' &&
+                    next.value === ':' &&
+                    tokenAdjacentTokens(t, next)
+                  ) {
+                    break;
+                  }
+                  if (t.type === 'punct') {
+                    if (t.value === '(' || t.value === '[' || t.value === '{') d += 1;
+                    else if (t.value === ')' || t.value === ']' || t.value === '}') d = Math.max(0, d - 1);
+                    if (d === 0 && t.value === ')') break;
+                  }
+                  j += 1;
+                }
+              }
+              continue;
+            }
           }
         }
-      }
-      if (close <= open) continue;
-      const header = line.slice(open + 1, close);
-      const brace = header.indexOf('{');
-      const paramSection = brace >= 0 ? header.slice(0, brace) : header;
-      const paramRegex = /([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)/g;
-      let paramMatch: RegExpExecArray | null;
-      while ((paramMatch = paramRegex.exec(paramSection)) !== null) {
-        const name = paramMatch[1];
-        add(name, 'parameter', open + 1 + paramMatch.index, lineNo, '参数');
+        j += 1;
       }
     }
 

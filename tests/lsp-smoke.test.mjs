@@ -370,3 +370,57 @@ test('XCL LSP: semantic tokens use dictionary and modifier positions', async () 
     await client.close();
   }
 });
+
+test('EXCL LSP: variable completion shows inferred and declared types', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-types-completion.excl').href;
+    const lines = [
+      'x=1',
+      's="hi"',
+      'b=true',
+      'arr=[1 2]',
+      'words:word[]=[me air]',
+      'obj={a=1 b="hi"}',
+      'v:word[]:=[me]',
+      'f=fn(pa:number pb:string { return($pa) })',
+      'p=$x',
+      'o=$obj.a',
+      'item0=$arr[0]',
+      '',
+    ];
+    const text = lines.join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const completion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 11, character: 0 },
+    });
+    const byLabel = new Map(completion.items.map((item) => [item.label, item]));
+    const detailOf = (name) => byLabel.get(name)?.detail;
+    assert.equal(detailOf('x'), '变量: number');
+    assert.equal(detailOf('s'), '变量: string');
+    assert.equal(detailOf('b'), '变量: bool');
+    assert.equal(detailOf('arr'), '变量: number[]');
+    assert.equal(detailOf('words'), '变量: word[]');
+    assert.equal(detailOf('obj'), '变量: {a:number b:string}');
+    assert.equal(detailOf('v'), '变量: word[]');
+    assert.equal(detailOf('f'), '函数: fn(pa:number pb:string)');
+    assert.equal(detailOf('p'), '变量: number');
+    assert.equal(detailOf('o'), '变量: number');
+    assert.equal(detailOf('item0'), '变量: number');
+    assert.equal(detailOf('pa'), '参数: number');
+    assert.equal(detailOf('pb'), '参数: string');
+
+    const hover = await client.request('textDocument/hover', {
+      textDocument: { uri },
+      position: { line: 8, character: 3 },
+    });
+    assert.ok(hover.contents.value.includes('number'), JSON.stringify(hover));
+  } finally {
+    await client.close();
+  }
+});
