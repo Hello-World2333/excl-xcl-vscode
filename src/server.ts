@@ -146,7 +146,7 @@ const EXCL_BUILTINS: Record<string, BuiltinDoc> = {
   getLength: { signature: 'getLength(x)', summary: '数组/字符串/对象长度（对象为键数）。' },
   typeof: { signature: 'typeof(x)', summary: '返回类型名字符串；细粒度对象类型与泛型内返回展开的静态类型，同时保留基础类别比较。' },
   cast: { signature: 'cast<Type>(value)', summary: '无视类型兼容检查的强制运行时转换；数组递归转换，联合类型按成员尝试，细粒度对象只重标记类型。' },
-  isAssignable: { signature: 'isAssignable<To, From>()', summary: '判断 From 类型能否赋值给 To 类型，返回 bool；接收 2 个类型参数、0 个值参数。' },
+  isAssignable: { signature: 'isAssignable<To From>()', summary: '判断 From 类型能否赋值给 To 类型，返回 bool；接收 2 个类型参数、0 个值参数。' },
   require: { signature: 'require(path)', summary: '加载另一个 EXCL 文件并返回其顶层 return 值；无顶层 return 返回 null。' },
   print: { signature: 'print(...)', summary: '编译期打印（stderr 前缀 [print]），返回 null。' },
   error: { signature: 'error(msg)', summary: '抛出可被 try 捕获的编译期错误。' },
@@ -184,7 +184,7 @@ const EXCL_TYPES: Record<string, string> = {
 };
 
 const EXCL_KEYWORD_INFO: Record<string, string> = {
-  fn: '函数字面量：`fn(a:number b:number=2 { ... })`；泛型函数写成 `fn<T, U>(...)`（尖括号紧贴 fn）。',
+  fn: '函数字面量：`fn(a:number b:number=2 { ... })`；泛型函数写成 `fn<T U>(...)`（类型参数用空白分隔，尖括号紧贴 fn）。',
   return: '从函数或文件模块返回；文件顶层 return 是模块返回值。',
   type: '类型别名声明：`type<Array<word[3]>>("MyType")`。',
   true: '布尔字面量 true。',
@@ -1104,10 +1104,6 @@ function scanExclTypeAtom(tokens: Token[], start: number): number {
   } else if (isPunctToken(tok, '{')) {
     i += 1;
     while (i < tokens.length && !isPunctToken(tokens[i], '}')) {
-      if (isPunctToken(tokens[i], ',') || isPunctToken(tokens[i], ';')) {
-        i += 1;
-        continue;
-      }
       const key = tokens[i];
       if (!key || (key.type !== 'ident' && key.type !== 'string')) return -1;
       i += 1;
@@ -1166,7 +1162,7 @@ function skipGenericArgs(tokens: Token[], start: number): number {
     else if (isPunctToken(tokens[j], '>')) {
       depth -= 1;
       if (depth === 0) return j + 1;
-    } else if (isPunctToken(tokens[j], '{') || isPunctToken(tokens[j], ';')) {
+    } else if (isPunctToken(tokens[j], ';')) {
       return -1;
     }
   }
@@ -1242,6 +1238,18 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
           if (tokens[k].type === 'ident') typeIndices.add(k);
         }
         i = Math.max(i, end - 1);
+      }
+    } else if (
+      tok.type === 'ident' &&
+      (tok.value === 'fn' || isGenericCallHead(tokens, i)) &&
+      isPunctToken(tokens[i + 1], '<') &&
+      tokensAdjacent(tok, tokens[i + 1])
+    ) {
+      const end = skipGenericArgs(tokens, i + 1);
+      if (end > 0) {
+        for (let k = i + 2; k < end - 1; k += 1) {
+          if (tokens[k].type === 'ident') typeIndices.add(k);
+        }
       }
     }
   }

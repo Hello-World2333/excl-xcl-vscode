@@ -580,9 +580,8 @@ class Parser {
       const fields: ObjectTypeField[] = [];
       const seen = new Set<string>();
       while (!this.isEof() && !this.isPunct('}')) {
-        if (this.isPunct(',') || this.isPunct(';')) {
-          this.next();
-          continue;
+        if (this.isPunct(',')) {
+          throw this.error('对象类型字段之间用空白分隔，EXCL 不使用逗号', this.peek());
         }
         const keyTok = this.peek();
         if (keyTok.type !== 'ident' && keyTok.type !== 'string') {
@@ -759,16 +758,17 @@ class Parser {
           throw this.error('泛型实参列表不能为空', this.peek());
         }
         const typeArgs: TypeNode[] = [];
-        for (;;) {
-          typeArgs.push(this.parseType());
-          if (this.isPunct(',')) {
-            this.next();
-            continue;
+        while (!this.isPunct('>')) {
+          if (this.isEof()) {
+            throw this.error('泛型实参缺少闭合的 >', this.peek());
           }
-          break;
+          if (this.isPunct(',')) {
+            throw this.error('泛型实参之间用空白分隔，EXCL 不使用逗号', this.peek());
+          }
+          typeArgs.push(this.parseType());
         }
-        if (!this.isPunct('>')) {
-          throw this.error('泛型实参缺少闭合的 >', this.peek());
+        if (typeArgs.length === 0) {
+          throw this.error('泛型实参列表不能为空', this.peek());
         }
         if (!this.isAdjacentToPrevious()) {
           throw this.error('泛型实参的 > 必须紧贴最后一个类型', this.peek());
@@ -781,8 +781,7 @@ class Parser {
         const args: Expr[] = [];
         while (!this.isEof() && !this.isPunct(')')) {
           if (this.isPunct(',')) {
-            this.next();
-            continue;
+            throw this.error('实参之间用空白分隔，EXCL 不使用逗号', this.peek());
           }
           args.push(this.parseExpr());
         }
@@ -801,8 +800,7 @@ class Parser {
         const args: Expr[] = [];
         while (!this.isEof() && !this.isPunct(')')) {
           if (this.isPunct(',')) {
-            this.next();
-            continue;
+            throw this.error('实参之间用空白分隔，EXCL 不使用逗号', this.peek());
           }
           args.push(this.parseExpr());
         }
@@ -906,8 +904,7 @@ class Parser {
         const elements: Expr[] = [];
         while (!this.isEof() && !this.isPunct(']')) {
           if (this.isPunct(',')) {
-            this.next();
-            continue;
+            throw this.error('数组元素之间用空白分隔，EXCL 不使用逗号', this.peek());
           }
           elements.push(this.parseExpr());
         }
@@ -918,7 +915,10 @@ class Parser {
         this.next();
         const entries: { key: string; value: Expr; line: number; length?: number; col: number }[] = [];
         while (!this.isEof() && !this.isPunct('}')) {
-          if (this.isPunct(',') || this.isPunct(';')) {
+          if (this.isPunct(',')) {
+            throw this.error('对象字段之间用空白分隔，EXCL 不使用逗号', this.peek());
+          }
+          if (this.isPunct(';')) {
             this.next();
             continue;
           }
@@ -987,7 +987,13 @@ class Parser {
     }
     const names: string[] = [];
     const seen = new Set<string>();
-    for (;;) {
+    while (!this.isPunct('>')) {
+      if (this.isEof()) {
+        throw this.error('类型参数列表缺少闭合的 >', this.peek());
+      }
+      if (this.isPunct(',')) {
+        throw this.error('类型参数之间用空白分隔，EXCL 不使用逗号', this.peek());
+      }
       const tok = this.peek();
       if (tok.type !== 'ident') {
         throw this.error('类型参数必须是标识符', tok);
@@ -1001,11 +1007,9 @@ class Parser {
       this.next();
       seen.add(tok.value);
       names.push(tok.value);
-      if (this.isPunct(',')) {
-        this.next();
-        continue;
-      }
-      break;
+    }
+    if (names.length === 0) {
+      throw this.error('泛型函数的类型参数列表不能为空', this.peek());
     }
     if (!this.isPunct('>')) {
       throw this.error('类型参数列表缺少闭合的 >', this.peek());
@@ -1033,8 +1037,7 @@ class Parser {
     const params: Param[] = [];
     while (!this.isEof() && !this.isPunct('{')) {
       if (this.isPunct(',')) {
-        this.next();
-        continue;
+        throw this.error('参数之间用空白分隔，EXCL 不使用逗号', this.peek());
       }
       if (this.isPunct('...')) {
         const dots = this.next();
@@ -1571,7 +1574,7 @@ export class Compiler {
     }
     if (t.kind === 'object') {
       if (t.fields.length === 0) return '{}';
-      return `{${t.fields.map((f) => `${f.name}:${this.displayType(f.type, new Set(seen))}`).join(', ')}}`;
+      return `{${t.fields.map((f) => `${f.name}:${this.displayType(f.type, new Set(seen))}`).join(' ')}}`;
     }
     const inner = this.displayType(t.elem, seen);
     const wrapped = this.isUnionType(t.elem) ? `(${inner})` : inner;
@@ -2503,7 +2506,7 @@ export class Compiler {
       const missing = typeParams.filter((name) => !inferred.has(name));
       if (missing.length > 0) {
         this.fail(
-          `无法推导类型参数 ${missing.join(', ')}；请显式指定，例如 f<${typeParams.join(', ')}>(...)`,
+          `无法推导类型参数 ${missing.join(' ')}；请显式指定，例如 f<${typeParams.join(' ')}>(...)`,
           call,
         );
       }
@@ -2549,7 +2552,7 @@ export class Compiler {
           const missing = typeParams.filter((name) => !ownSubst!.has(name));
           if (missing.length > 0) {
             this.fail(
-              `无法推导类型参数 ${missing.join(', ')}；请显式指定，例如 f<${typeParams.join(', ')}>(...)`,
+              `无法推导类型参数 ${missing.join(' ')}；请显式指定，例如 f<${typeParams.join(' ')}>(...)`,
               callSite,
             );
           }
@@ -3233,7 +3236,7 @@ export class Compiler {
         this.fail(`isAssignable 不接受值参数，得到 ${args.length} 个`, call);
       }
       if (!call.typeArgs || call.typeArgs.length !== 2) {
-        this.fail('isAssignable 需要 2 个类型参数，应写成 isAssignable<To, From>()', call);
+        this.fail('isAssignable 需要 2 个类型参数，应写成 isAssignable<To From>()', call);
       }
       const target = this.resolveType(call.typeArgs[0]);
       const source = this.resolveType(call.typeArgs[1]);
