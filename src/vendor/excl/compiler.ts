@@ -27,6 +27,8 @@ export interface CompileOptions {
   sourcePath?: string;
   /** 禁用所有 warning 诊断；error 仍照常报告并导致编译失败。 */
   disableWarnings?: boolean;
+  /** 可选的文件读取回调，用于读取未保存的编辑器内容或测试夹具。 */
+  readFile?: (filePath: string) => string | undefined;
 }
 
 export interface OutputItem {
@@ -1447,6 +1449,7 @@ export class Compiler {
   moduleCache: Map<string, Value>;
   loadingModules: Set<string>;
   disableWarnings: boolean;
+  private readFile?: (filePath: string) => string | undefined;
   /** 泛型函数调用期间的类型参数绑定栈；内层覆盖外层。 */
   typeParamStack: Map<string, TypeNode>[] = [];
   /** 编译期静态检查：记录所有出现过的函数字面量，用于对未调用函数也报告内部错误。 */
@@ -1472,12 +1475,13 @@ export class Compiler {
     this.moduleCache = moduleState?.cache ?? new Map();
     this.loadingModules = moduleState?.loading ?? new Set();
     this.disableWarnings = options.disableWarnings === true;
+    this.readFile = options.readFile;
   }
 
   compile(source: string): CompileResult {
     this.moduleReturnValue = NULL_VALUE;
     const includeDiagnostics: IncludeDiagnostic[] = [];
-    const expandedResult = expandIncludesDetailed(source, this.currentFile, includeDiagnostics);
+    const expandedResult = expandIncludesDetailed(source, this.currentFile, includeDiagnostics, [], this.readFile);
     const expanded = expandedResult.text;
     this.includeLineOrigins = expandedResult.lineOrigins;
     for (const d of includeDiagnostics) {
@@ -4794,10 +4798,15 @@ export class Compiler {
         return [this.moduleCache.get(resolved)!];
       }
       let moduleSource: string | null = null;
-      try {
-        if (fs.statSync(resolved).isFile()) moduleSource = fs.readFileSync(resolved, 'utf8');
-      } catch {
-        moduleSource = null;
+      if (this.readFile) {
+        const content = this.readFile(resolved);
+        if (typeof content === 'string') moduleSource = content;
+      } else {
+        try {
+          if (fs.statSync(resolved).isFile()) moduleSource = fs.readFileSync(resolved, 'utf8');
+        } catch {
+          moduleSource = null;
+        }
       }
       if (moduleSource === null) {
         this.fail(`require 文件不存在：${spec}`, call);
@@ -4811,6 +4820,7 @@ export class Compiler {
             maxMacroExpansions: this.options.maxMacroExpansions,
             sourcePath: resolved,
             disableWarnings: this.disableWarnings,
+            readFile: this.readFile,
           },
           { cache: this.moduleCache, loading: this.loadingModules },
         );
@@ -5203,6 +5213,12 @@ export class Compiler {
     if (v.kind === 'word') {
       if (v.name === 'newline') this.pushOutput({ kind: 'line', text: 'line()', ...loc });
       else this.pushOutput({ kind: 'word', text: v.name, ...loc });
+      return;
+    }
+    if (v.kind === 'num' && v.literal) {
+      // 顶层词流只接受 word；有效的 XCL 数字词（0-6、1e1 等）按词形直接输出，不必手写 toWord。
+      const word = this.numLiteralToWord(v.raw, node);
+      this.pushOutput({ kind: 'word', text: word.kind === 'word' ? word.name : String(v.value), ...loc });
       return;
     }
     if (v.kind === 'array') {

@@ -49,6 +49,7 @@ export function expandIncludesDetailed(
   filePath: string | null,
   diagnostics: IncludeDiagnostic[],
   stack: string[] = [],
+  readFile?: (filePath: string) => string | undefined,
 ): { text: string; lineOrigins: IncludeLineOrigin[] } {
   const currentPath = filePath ? path.resolve(filePath) : null;
   const chain = currentPath ? [...stack, currentPath] : stack;
@@ -175,10 +176,15 @@ export function expandIncludesDetailed(
         continue;
       }
       let includedSource: string | null = null;
-      try {
-        if (fs.statSync(target).isFile()) includedSource = fs.readFileSync(target, 'utf8');
-      } catch {
-        includedSource = null;
+      if (readFile) {
+        const content = readFile(target);
+        includedSource = typeof content === 'string' ? content : null;
+      } else {
+        try {
+          if (fs.statSync(target).isFile()) includedSource = fs.readFileSync(target, 'utf8');
+        } catch {
+          includedSource = null;
+        }
       }
       if (includedSource === null) {
         diagnostics.push({
@@ -191,7 +197,7 @@ export function expandIncludesDetailed(
         advance(end - i);
         continue;
       }
-      const expanded = expandIncludesDetailed(includedSource, target, diagnostics, chain);
+      const expanded = expandIncludesDetailed(includedSource, target, diagnostics, chain, readFile);
       pushExpanded(expanded, { file: currentPath, line: startLine });
       advance(end - i);
       continue;
@@ -216,6 +222,7 @@ export function expandIncludes(
   filePath: string | null,
   diagnostics: IncludeDiagnostic[],
   stack: string[] = [],
+  readFile?: (filePath: string) => string | undefined,
 ): string {
-  return expandIncludesDetailed(source, filePath, diagnostics, stack).text;
+  return expandIncludesDetailed(source, filePath, diagnostics, stack, readFile).text;
 }

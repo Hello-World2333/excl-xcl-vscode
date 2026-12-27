@@ -670,3 +670,136 @@ test('EXCL LSP: bare variable-like words are silent and forget-$ errors include 
     await client.close();
   }
 });
+
+
+test('EXCL LSP: require() module return types are inferred from module top-level return', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-module-type-'));
+  const client = await setup();
+  try {
+    const modPath = path.join(dir, 'mod.excl');
+    const mainPath = path.join(dir, 'main.excl');
+    fs.writeFileSync(
+      modPath,
+      'answer:number=42\ngreet=fn(name:word { return($name) })\nreturn({\n  answer=$answer\n  greet=$greet\n})\n',
+      'utf8',
+    );
+    const mainText = 'mod=require("./mod.excl")\nprint($mod.answer)\n';
+    fs.writeFileSync(mainPath, mainText, 'utf8');
+    const uri = pathToFileURL(mainPath).href;
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text: mainText },
+    });
+    await wait;
+    const hover = await client.request('textDocument/hover', {
+      textDocument: { uri },
+      position: { line: 1, character: 8 },
+    });
+    assert.ok(hover, 'hover exists');
+    assert.ok(hover.contents.value.includes('{answer:number greet:function}'), hover.contents.value);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EXCL LSP: import string path completion and #include file symbol completion', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-import-complete-'));
+  const client = await setup();
+  try {
+    fs.mkdirSync(path.join(dir, 'sub'));
+    fs.writeFileSync(path.join(dir, 'sub', 'utils.excl'), '#define : someWord\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'lib.excl'), '#define : someWord\nFOO:word=hello\nfnIncluded=fn({ return(me) })\n', 'utf8');
+    const mainPath = path.join(dir, 'main.excl');
+    const mainText = '#include "lib.excl"\n\n';
+    fs.writeFileSync(mainPath, mainText, 'utf8');
+    const uri = pathToFileURL(mainPath).href;
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text: mainText },
+    });
+    await wait;
+    const symbolCompletion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 1, character: 0 },
+    });
+    const labels = symbolCompletion.items.map((item) => item.label);
+    assert.ok(labels.includes('FOO'), JSON.stringify(labels));
+    assert.ok(labels.includes(':'), JSON.stringify(labels));
+    assert.ok(labels.includes('fnIncluded'), JSON.stringify(labels));
+
+    const pathDoc = '#include "sub/\n';
+    const pathUri = pathToFileURL(path.join(dir, 'pathdoc.excl')).href;
+    const pathWait = client.waitDiagnostics(pathUri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: pathUri, languageId: 'excl', version: 1, text: pathDoc },
+    });
+    await pathWait;
+    const pathCompletion = await client.request('textDocument/completion', {
+      textDocument: { uri: pathUri },
+      position: { line: 0, character: pathDoc.indexOf('sub/') + 4 },
+    });
+    const pathLabels = pathCompletion.items.map((item) => item.label);
+    assert.ok(pathLabels.includes('sub/utils.excl'), JSON.stringify(pathLabels));
+
+    const reqDoc = 'u=require("./li';
+    const reqUri = pathToFileURL(path.join(dir, 'reqdoc.excl')).href;
+    const reqWait = client.waitDiagnostics(reqUri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: reqUri, languageId: 'excl', version: 1, text: reqDoc },
+    });
+    await reqWait;
+    const reqCompletion = await client.request('textDocument/completion', {
+      textDocument: { uri: reqUri },
+      position: { line: 0, character: reqDoc.length },
+    });
+    const reqLabels = reqCompletion.items.map((item) => item.label);
+    assert.ok(reqLabels.includes('lib.excl'), JSON.stringify(reqLabels));
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EXCL LSP: unsaved included file edits revalidate dependent documents', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-dep-sync-'));
+  const client = await setup();
+  try {
+    const libPath = path.join(dir, 'lib.excl');
+    const mainPath = path.join(dir, 'main.excl');
+    fs.writeFileSync(libPath, 'FOO:word=me\n', 'utf8');
+    const mainText = '#include "lib.excl"\nn:number=$FOO\n';
+    fs.writeFileSync(mainPath, mainText, 'utf8');
+    const mainUri = pathToFileURL(mainPath).href;
+    const libUri = pathToFileURL(libPath).href;
+    const mainWait = client.waitDiagnostics(mainUri);
+    const libWait = client.waitDiagnostics(libUri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: mainUri, languageId: 'excl', version: 1, text: mainText },
+    });
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: libUri, languageId: 'excl', version: 1, text: 'FOO:word=me\n' },
+    });
+    const [initialMain] = await Promise.all([mainWait, libWait]);
+    assert.ok(
+      initialMain.some((d) => d.message.includes('不能将类型 word 赋值给 number')),
+      JSON.stringify(initialMain),
+    );
+    client.notify('textDocument/didChange', {
+      textDocument: { uri: libUri, version: 2 },
+      contentChanges: [{ text: 'FOO:number=7\n' }],
+    });
+    let updated = [];
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      updated = await client.waitDiagnostics(mainUri);
+      if (!updated.some((d) => d.severity === 1)) break;
+    }
+    assert.ok(
+      !updated.some((d) => d.severity === 1),
+      JSON.stringify(updated),
+    );
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

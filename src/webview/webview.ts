@@ -352,7 +352,7 @@ function renderSearch(prefill: string): void {
       toast('该结果没有可插入的 XCL');
       return;
     }
-    vscode.postMessage({ type: 'insert', text, replaceSelection: false });
+    vscode.postMessage({ type: 'insert', text, replaceSelection: false, closePanel: true });
     toast(`已发送插入：${text}`);
   };
 
@@ -571,8 +571,10 @@ interface PreviewDiagnostic {
 
 interface PreviewPayload {
   fileName?: string;
+  fileKey?: string;
   languageId?: string;
   pinned?: boolean;
+  notesEnabled?: boolean;
   xcl?: string;
   svg?: string;
   renderError?: string;
@@ -590,6 +592,9 @@ function renderPreview(): void {
       </div>
       <div class="preview-tools">
         <button type="button" id="preview-pin" title="固定当前预览文件" aria-pressed="false">固定</button>
+        <label class="preview-notes-toggle" title="在预览中显示 XWiki 字形备注（连接 XWiki 获取）">
+          <input type="checkbox" id="preview-notes" /> 备注
+        </label>
         <button type="button" id="preview-zoom-out" title="缩小">−</button>
         <span class="zoom-label" id="preview-zoom-label">100%</span>
         <button type="button" id="preview-zoom-in" title="放大">＋</button>
@@ -627,7 +632,9 @@ function renderPreview(): void {
   const printsPre = document.getElementById('preview-prints') as HTMLElement;
   const zoomLabel = document.getElementById('preview-zoom-label') as HTMLElement;
   const pinButton = document.getElementById('preview-pin') as HTMLButtonElement;
+  const notesToggle = document.getElementById('preview-notes') as HTMLInputElement;
   let zoom = 1;
+  let lastFileKey: string | null = null;
 
   const applyZoom = () => {
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
@@ -643,21 +650,40 @@ function renderPreview(): void {
 
   const renderPayload = (payload: PreviewPayload) => {
     const fileName = payload.fileName || '';
+    const fileKey = payload.fileKey || fileName || '';
+    const fileChanged = fileKey !== lastFileKey;
+    if (fileChanged) {
+      lastFileKey = fileKey;
+      canvas.innerHTML = '';
+      canvas.hidden = true;
+      canvas.classList.remove('preview-stale');
+      empty.hidden = false;
+    }
     const languageId = payload.languageId || '';
     const langLabel = languageId === 'excl' ? 'EXCL → XCL' : languageId === 'xcl' ? 'XCL' : '';
     const pinLabel = payload.pinned ? ' · 已固定' : '';
     pinButton.setAttribute('aria-pressed', payload.pinned ? 'true' : 'false');
     pinButton.textContent = payload.pinned ? '已固定' : '固定';
     pinButton.title = payload.pinned ? '取消固定，恢复跟随当前编辑器' : '固定当前预览文件，切换编辑器不改变预览目标';
+    notesToggle.checked = payload.notesEnabled === true;
     fileEl.textContent = fileName ? `${fileName}${langLabel ? ` · ${langLabel}` : ''}${pinLabel}` : '等待打开 .excl 或 .xcl 文件…';
 
     const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics : [];
     const renderWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
     const errors = diagnostics.filter((item) => item.severity === 'error').length;
     const warnings = diagnostics.filter((item) => item.severity === 'warning').length + renderWarnings.length;
+    const isRealError =
+      errors > 0 ||
+      Boolean(
+        payload.renderError &&
+          !payload.renderError.includes('没有可预览') &&
+          !payload.renderError.includes('文件为空'),
+      );
+    const keepStale = !payload.svg && !fileChanged && Boolean(canvas.querySelector('svg')) && isRealError;
     const statusParts: string[] = [];
     if (!fileName) statusParts.push('未选择文件');
     else if (payload.svg) statusParts.push('预览已更新');
+    else if (keepStale) statusParts.push('保留上次预览（已变暗）');
     else statusParts.push('暂无可用预览');
     if (errors) statusParts.push(`${errors} 个错误`);
     if (warnings) statusParts.push(`${warnings} 个警告`);
@@ -667,9 +693,15 @@ function renderPreview(): void {
     if (payload.svg) {
       canvas.innerHTML = payload.svg;
       canvas.hidden = false;
+      canvas.classList.remove('preview-stale');
       empty.hidden = true;
       applyZoom();
+    } else if (keepStale) {
+      canvas.hidden = false;
+      canvas.classList.add('preview-stale');
+      empty.hidden = true;
     } else {
+      canvas.classList.remove('preview-stale');
       setEmpty(fileName ? '暂无预览' : '等待预览', payload.renderError || '等待编辑器中的 XCL 输出…');
     }
 
@@ -718,6 +750,9 @@ function renderPreview(): void {
   pinButton.addEventListener('click', () => {
     const pinned = pinButton.getAttribute('aria-pressed') === 'true';
     vscode.postMessage({ type: 'preview.pin', pinned: !pinned });
+  });
+  notesToggle.addEventListener('change', () => {
+    vscode.postMessage({ type: 'preview.toggleNotes', enabled: notesToggle.checked });
   });
 
   window.addEventListener('message', (event) => {

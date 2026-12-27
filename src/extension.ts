@@ -10,7 +10,7 @@ import {
 } from 'vscode-languageclient/node';
 import { loadDictionary } from './vendor/xcl/loadDictionary.ts';
 import type { Dictionary } from './vendor/xcl/dictionary.ts';
-import { renderXclSvg } from './renderPreview.ts';
+import { collectXclTokens, renderXclSvg } from './renderPreview.ts';
 import { checkXclRenderable, makeSourceLineReader, mapXclPosToExclSource } from './renderCheck.ts';
 import { compileExcl } from './vendor/excl/compiler.ts';
 
@@ -27,6 +27,10 @@ let previewPanel: vscode.WebviewPanel | undefined;
 let previewTargetUri: string | undefined;
 let previewPinned = false;
 let previewTimer: ReturnType<typeof setTimeout> | undefined;
+let previewUpdateVersion = 0;
+const glyphNoteCache = new Map<string, string | null>();
+let glyphNotesCacheBase = '';
+const GLYPH_NOTE_BATCH_SIZE = 200;
 
 function getDictionary(): Dictionary {
   if (!dictionaryCache) {
@@ -90,6 +94,64 @@ function normalizeApiBase(raw: string | undefined): string {
 
 function clampString(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
+}
+
+/** 读取文件时优先返回 VS Code 中已打开但尚未保存的文档内容。 */
+function readFileOverlay(filePath: string): string | undefined {
+  const resolved = path.resolve(filePath);
+  const open = vscode.workspace.textDocuments.find(
+    (doc) => doc.uri.scheme === 'file' && path.resolve(doc.uri.fsPath) === resolved,
+  );
+  if (open) return open.getText();
+  try {
+    return fs.readFileSync(resolved, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchGlyphNotes(tokens: string[], base: string): Promise<Record<string, string>> {
+  if (base !== glyphNotesCacheBase) {
+    glyphNotesCacheBase = base;
+    glyphNoteCache.clear();
+  }
+  const unique = [...new Set(tokens)];
+  for (let i = 0; i < unique.length; i += GLYPH_NOTE_BATCH_SIZE) {
+    const batch = unique.slice(i, i + GLYPH_NOTE_BATCH_SIZE).filter((token) => !glyphNoteCache.has(token));
+    if (batch.length === 0) continue;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch(`${base}glyph-notes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ xcl: batch }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`XWiki API 返回 ${response.status} ${response.statusText}`);
+      }
+      const payload = (await response.json()) as { notes?: unknown };
+      const notes = Array.isArray(payload.notes) ? payload.notes : [];
+      batch.forEach((token, index) => {
+        const value = notes[index];
+        glyphNoteCache.set(token, typeof value === 'string' ? value : null);
+      });
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new Error('请求 XWiki 备注超时（12 秒）');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const result: Record<string, string> = {};
+  for (const token of unique) {
+    const note = glyphNoteCache.get(token);
+    if (note) result[token] = note;
+  }
+  return result;
 }
 
 function mapSearchItem(item: unknown): Record<string, unknown> | null {
@@ -202,7 +264,7 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
     try {
       if (message.type === 'insert' && typeof message.text === 'string') {
         await insertIntoEditor(getTargetUri(), message.text, message.replaceSelection === true);
-        if (mode === 'converter' && message.closePanel === true) {
+        if ((mode === 'converter' || mode === 'search') && message.closePanel === true) {
           panel.dispose();
         }
       } else if (message.type === 'copy' && typeof message.text === 'string') {
@@ -210,6 +272,11 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
         void vscode.window.showInformationMessage('已复制到剪贴板。');
       } else if (mode === 'preview' && (message.type === 'preview.ready' || message.type === 'preview.refresh')) {
         void updatePreview();
+      } else if (mode === 'preview' && message.type === 'preview.toggleNotes') {
+        await vscode.workspace
+          .getConfiguration('exclXcl')
+          .update('preview.showNotes', message.enabled === true, vscode.ConfigurationTarget.Global);
+        schedulePreview(20);
       } else if (mode === 'preview' && message.type === 'preview.pin') {
         if (message.pinned === true && previewTargetUri) {
           previewPinned = true;
@@ -304,6 +371,7 @@ function schedulePreview(delay = 120): void {
 async function updatePreview(): Promise<void> {
   if (!previewPanel) return;
   const panel = previewPanel;
+  const updateVersion = ++previewUpdateVersion;
   let document: vscode.TextDocument | undefined;
   if (previewTargetUri) {
     document = vscode.workspace.textDocuments.find((item) => item.uri.toString() === previewTargetUri);
@@ -317,8 +385,10 @@ async function updatePreview(): Promise<void> {
       type: 'preview.update',
       payload: {
         fileName: '',
+        fileKey: '',
         languageId: '',
         pinned: previewPinned,
+        notesEnabled: vscode.workspace.getConfiguration('exclXcl').get<boolean>('preview.showNotes', false),
         xcl: '',
         svg: '',
         renderError: previewPinned
@@ -335,6 +405,8 @@ async function updatePreview(): Promise<void> {
 
   const text = document.getText();
   const sourcePath = document.uri.scheme === 'file' ? document.uri.fsPath : undefined;
+  const config = vscode.workspace.getConfiguration('exclXcl');
+  const notesEnabled = config.get<boolean>('preview.showNotes', false);
   let xcl = '';
   let renderError = '';
   let diagnostics: { severity: string; line: number; col: number; message: string; file?: string }[] = [];
@@ -342,10 +414,9 @@ async function updatePreview(): Promise<void> {
   let warnings: string[] = [];
 
   if (document.languageId === 'excl') {
-    const config = vscode.workspace.getConfiguration('exclXcl');
     const disableWarnings = config.get<boolean>('diagnostics.disableWarnings', false);
     try {
-      const result = compileExcl(text, { sourcePath, disableWarnings });
+      const result = compileExcl(text, { sourcePath, disableWarnings, readFile: readFileOverlay });
       diagnostics = result.diagnostics.map((item) => {
         let file: string | undefined;
         if (item.file && sourcePath && path.resolve(item.file) !== path.resolve(sourcePath)) {
@@ -367,13 +438,7 @@ async function updatePreview(): Promise<void> {
         const issue = checkXclRenderable(xcl, getDictionary());
         if (issue) {
           const mainPath = sourcePath ? path.resolve(sourcePath) : undefined;
-          const readLine = makeSourceLineReader(text, mainPath, (filePath) => {
-            try {
-              return fs.readFileSync(filePath, 'utf8');
-            } catch {
-              return undefined;
-            }
-          });
+          const readLine = makeSourceLineReader(text, mainPath, readFileOverlay);
           const loc = mapXclPosToExclSource(xcl, issue.pos, result.xclLineSources, readLine);
           const fileLabel =
             loc.file && mainPath && path.resolve(loc.file) !== mainPath
@@ -400,10 +465,22 @@ async function updatePreview(): Promise<void> {
   }
 
   let svg = '';
+  let notes: Record<string, string> | undefined;
   if (!renderError) {
     if (!xcl.trim()) {
       renderError = document.languageId === 'excl' ? '当前 EXCL 文件没有可预览的 XCL 输出。' : '当前 XCL 文件为空。';
     } else {
+      if (notesEnabled) {
+        try {
+          const tokens = collectXclTokens(xcl, getDictionary());
+          const base = normalizeApiBase(config.get<string>('xwikiApiBaseUrl', DEFAULT_XWIKI_API));
+          notes = await fetchGlyphNotes(tokens, base);
+        } catch (error) {
+          warnings = [...warnings, `备注获取失败：${error instanceof Error ? error.message : String(error)}`];
+          notes = {};
+        }
+      }
+      if (updateVersion !== previewUpdateVersion) return;
       const rendered = renderXclSvg(xcl, getDictionary(), {
         cell: 72,
         padding: 16,
@@ -411,20 +488,23 @@ async function updatePreview(): Promise<void> {
         background: 'transparent',
         strokeWidth: 0.068,
         lineSpacing: 1.5,
+        ...(notes ? { notes } : {}),
       });
       svg = rendered.svg;
-      warnings = rendered.warnings;
+      warnings = [...warnings, ...rendered.warnings];
       if (rendered.error) renderError = rendered.error;
     }
   }
 
-  if (!previewPanel || previewPanel !== panel) return;
+  if (!previewPanel || previewPanel !== panel || updateVersion !== previewUpdateVersion) return;
   void panel.webview.postMessage({
     type: 'preview.update',
     payload: {
       fileName: path.basename(document.fileName || document.uri.path),
+      fileKey: document.uri.toString(),
       languageId: document.languageId,
       pinned: previewPinned,
+      notesEnabled,
       xcl,
       svg,
       renderError,
@@ -478,6 +558,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     },
   };
   const config = vscode.workspace.getConfiguration('exclXcl');
+  const fileWatcher = vscode.workspace.createFileSystemWatcher('**/*.{excl,xcl}');
   const clientOptions: LanguageClientOptions = {
     documentSelector: [
       { scheme: 'file', language: 'excl' },
@@ -485,7 +566,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       { scheme: 'file', language: 'xcl' },
       { scheme: 'untitled', language: 'xcl' },
     ],
-    synchronize: { configurationSection: 'exclXcl' },
+    synchronize: { configurationSection: 'exclXcl', fileEvents: fileWatcher },
     initializationOptions: {
       disableWarnings: config.get<boolean>('diagnostics.disableWarnings', false),
       diagnosticsEnabled: config.get<boolean>('diagnostics.enable', true),
@@ -498,10 +579,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('exclXcl.openConverter', openConverter),
     vscode.commands.registerCommand('exclXcl.searchXwikiGlyphs', openSearch),
     vscode.commands.registerCommand('exclXcl.openPreview', openPreview),
+    fileWatcher,
+    fileWatcher.onDidChange(() => {
+      if (previewPanel) schedulePreview(80);
+    }),
+    fileWatcher.onDidCreate(() => {
+      if (previewPanel) schedulePreview(80);
+    }),
+    fileWatcher.onDidDelete(() => {
+      if (previewPanel) schedulePreview(80);
+    }),
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (!previewPanel) return;
-      if (event.document.uri.toString() !== previewTargetUri) return;
-      if (isPreviewableDocument(event.document)) schedulePreview();
+      if (isPreviewableDocument(event.document)) schedulePreview(80);
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (!event.affectsConfiguration('exclXcl.preview.showNotes') && !event.affectsConfiguration('exclXcl.xwikiApiBaseUrl')) return;
+      if (event.affectsConfiguration('exclXcl.xwikiApiBaseUrl')) glyphNoteCache.clear();
+      schedulePreview(20);
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       if (!previewPanel || previewPinned) return;
