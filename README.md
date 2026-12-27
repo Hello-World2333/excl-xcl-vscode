@@ -1,13 +1,13 @@
 # EXCL / XCL 语言工具（VS Code 插件）
 
-面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.0。
+面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.1。
 
 ## 功能
 
-- **语法高亮与语言配置**：`.excl`、`.xcl` 文件高亮、括号配对、注释、代码片段。
+- **语法高亮与语言配置**：`.excl`、`.xcl` 文件高亮、括号配对、注释、代码片段；LSP 语义高亮加载 `data/words.json` 字库，按实际语法位置区分内置文字、类型、变量、参数、函数、修饰符与属性（例如 `number` 在类型位置是类型，在表达式字面量位置是内置文字，在对象字面量中是属性）。
 - **LSP 语言服务**：
-  - EXCL：调用 `@linyun-host/excl` 编译器做实时诊断（error 阻断、warning 可配置），补全内建函数/类型/当前文件符号，悬停文档，跳转定义（变量、函数、参数、类型别名、宏、`#include`/`require` 路径），重命名（准备 + 全文件编辑），文档符号。
-  - XCL：与 `@linyun-host/xcl` 渲染 CLI 相同的解析/展开/笔画上限诊断，补全结构函数、修饰符与词典文字，悬停显示词典释义。
+  - EXCL：调用 `@linyun-host/excl` 编译器做实时诊断（error 阻断、warning 可配置），补全内建函数/类型/当前文件符号/字库内置文字，悬停文档（字库文字显示中文释义），跳转定义（变量、函数、参数、类型别名、宏、`#include`/`require` 路径），重命名（准备 + 全文件编辑），文档符号，上下文感知语义高亮。
+  - XCL：与 `@linyun-host/xcl` 渲染 CLI 相同的解析/展开/笔画上限诊断，补全结构函数、修饰符与词典文字，悬停显示词典释义，加载字库的语义高亮（区分内置文字、结构函数与修饰符）。
 - **实时预览**：`EXCL / XCL: 打开实时预览` 打开侧边预览面板；跟随当前 `.excl`/`.xcl` 编辑器实时更新，EXCL 在内存中编译成 XCL 后直接用与 xcl CLI 相同的 renderer 渲染（错误时显示诊断并暂停预览），XCL 直接渲染；支持缩放、诊断列表、编译期 `print` 与 XCL 源码查看。
 - **换算器**：与 `linyun-xing-wiki` 的 `units / numeralDsl / unitSelection` 对齐的精确有理数换算，支持十进制/七进制、循环小数、兴人单位，实时渲染 XCL 字形，`Enter` 或按钮插入编辑器（替换选区）。
 - **XWiki 自造字搜索**：调用 linyun-xing-wiki 公开 API（默认 `https://ipv4.linyun.host:62343/proxy/linyun/xwiki/`），支持 `hybrid` / `literal` 检索和“仅看自造字/社区释义”，每个结果带 XCL 字形预览、释义、来源与插入/复制按钮。
@@ -21,15 +21,19 @@ npm test
 npm run vsix
 ```
 
-生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.0.vsix`（实际文件名以 `vsce` 输出为准）。
+生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.1.vsix`（实际文件名以 `vsce` 输出为准）。
 
 在 VS Code 中“扩展 → 从 VSIX 安装…”选择该文件即可。
 
 ## 命令与快捷键
 
-- `EXCL / XCL: 打开实时预览`（编辑器右键菜单；EXCL/XCL 文件内 `Ctrl+Alt+V` / macOS `Cmd+Alt+V`）
-- `EXCL / XCL: 打开换算器`（编辑器右键菜单；EXCL/XCL 文件内 `Ctrl+Alt+U` / macOS `Cmd+Alt+U`）
-- `EXCL / XCL: 搜索 XWiki 自造字`（编辑器右键菜单）
+三个入口同时注册在命令面板、编辑器右上角按钮、编辑器右键菜单和全局快捷键：
+
+| 功能 | 命令 | 右上角图标 | Windows / Linux | macOS |
+| --- | --- | --- | --- | --- |
+| 实时预览 | `EXCL/XCL: 打开实时预览` | `$(preview)` | `Ctrl+Alt+V` | `Cmd+Alt+V` |
+| 换算器 | `EXCL/XCL: 打开换算器` | `$(symbol-operator)` | `Ctrl+Alt+U` | `Cmd+Alt+U` |
+| XWiki 字形搜索 | `EXCL/XCL: 搜索 XWiki 自造字` | `$(search)` | `Ctrl+Alt+F` | `Cmd+Alt+F` |
 
 ## 设置
 

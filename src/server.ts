@@ -25,10 +25,11 @@ import {
   WorkspaceEdit,
   PrepareRenameParams,
   DidChangeConfigurationNotification,
+  SemanticTokensBuilder,
 } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { compileExcl } from './vendor/excl/compiler.ts';
-import { lex } from './vendor/excl/lexer.ts';
+import { lex, type Token } from './vendor/excl/lexer.ts';
 import type { Dictionary, WordEntry } from './vendor/xcl/dictionary.ts';
 import { loadDictionary } from './vendor/xcl/loadDictionary.ts';
 import { evalNode, parseDslResult, modifiersFor } from './vendor/xcl/dsl.ts';
@@ -289,9 +290,11 @@ function collectExclSymbols(text: string): ExclSymbol[] {
       }
       if (close <= open) continue;
       const header = line.slice(open + 1, close);
+      const brace = header.indexOf('{');
+      const paramSection = brace >= 0 ? header.slice(0, brace) : header;
       const paramRegex = /([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)/g;
       let paramMatch: RegExpExecArray | null;
-      while ((paramMatch = paramRegex.exec(header)) !== null) {
+      while ((paramMatch = paramRegex.exec(paramSection)) !== null) {
         const name = paramMatch[1];
         add(name, 'parameter', open + 1 + paramMatch.index, lineNo, '参数');
       }
@@ -644,10 +647,38 @@ function completeExcl(doc: TextDocument, position: Position): CompletionList {
     }
   }
 
+  if (!hasDollar) {
+    const dict = dictionary();
+    const lower = prefix.toLowerCase();
+    const entries = lower
+      ? dict.entries.filter(
+          (entry) => entry.word.toLowerCase().startsWith(lower) || entry.zh.includes(prefix),
+        )
+      : dict.entries.filter((entry) => entry.struct === 's');
+    for (const entry of entries.slice(0, 400)) {
+      items.push({
+        label: entry.word,
+        kind: CompletionItemKind.Constant,
+        detail: `${entry.zh}${entry.struct ? ` · ${entry.struct}` : ''}`,
+        documentation: {
+          kind: MarkupKind.Markdown,
+          value: `**${entry.zh}**\n\n${entry.gloss || entry.note || ''}${entry.struct ? `\n\n结构：\`${entry.struct}\`` : ''}`,
+        },
+        insertText: entry.word,
+        filterText: `${entry.word} ${entry.zh}`,
+        sortText: `6_${entry.word}`,
+      });
+    }
+  }
+
   // 只在有前缀时做轻量过滤，避免部分客户端大小写/模糊过滤差异
   const lowerPrefix = prefix.toLowerCase();
   const filtered = lowerPrefix
-    ? items.filter((item) => item.label.toLowerCase().includes(lowerPrefix))
+    ? items.filter(
+        (item) =>
+          item.label.toLowerCase().includes(lowerPrefix) ||
+          String(item.filterText ?? '').toLowerCase().includes(lowerPrefix),
+      )
     : items;
   return { isIncomplete: false, items: filtered };
 }
@@ -656,7 +687,27 @@ function hoverExcl(doc: TextDocument, position: Position): Hover | null {
   const text = doc.getText();
   const offset = doc.offsetAt(position);
   const ident = identifierAt(text, offset);
-  if (ident) {
+  if (!ident) return null;
+  const range = Range.create(doc.positionAt(ident.start), doc.positionAt(ident.end));
+  const classified = findClassifiedAt(classifyExclTokens(doc, text, dictionary()), offset);
+  const kind = classified?.kind;
+
+  if (kind === 'dictionaryWord') {
+    const entry = dictionary().get(ident.name);
+    if (entry) {
+      const lines = [`**${entry.word}** — ${entry.zh || '（无中文名）'}`];
+      if (entry.gloss) lines.push(entry.gloss);
+      if (entry.struct) lines.push(`结构：\`${entry.struct}\``);
+      return { contents: { kind: MarkupKind.Markdown, value: lines.join('\n\n') }, range };
+    }
+  }
+  if (kind === 'xclModifier') {
+    return {
+      contents: { kind: MarkupKind.Markdown, value: `**修饰符** \`${ident.name}\`\n\n用于 XCL 结构函数。` },
+      range,
+    };
+  }
+  if (kind === 'builtinFunction' || kind === 'function') {
     const builtin = EXCL_BUILTINS[ident.name];
     if (builtin) {
       return {
@@ -664,42 +715,69 @@ function hoverExcl(doc: TextDocument, position: Position): Hover | null {
           kind: MarkupKind.Markdown,
           value: `\`\`\`excl\n${builtin.signature}\n\`\`\`\n\n${builtin.summary}`,
         },
-        range: Range.create(doc.positionAt(ident.start), doc.positionAt(ident.end)),
+        range,
       };
     }
+  }
+  if (kind === 'type' || kind === undefined) {
     const typeDoc = EXCL_TYPES[ident.name];
     if (typeDoc) {
       return {
         contents: { kind: MarkupKind.Markdown, value: `**${ident.name}**\n\n${typeDoc}` },
-        range: Range.create(doc.positionAt(ident.start), doc.positionAt(ident.end)),
+        range,
       };
     }
+  }
+  if (kind === 'keyword' || kind === undefined) {
     if (EXCL_KEYWORD_INFO[ident.name]) {
       return {
         contents: { kind: MarkupKind.Markdown, value: `**${ident.name}**\n\n${EXCL_KEYWORD_INFO[ident.name]}` },
-        range: Range.create(doc.positionAt(ident.start), doc.positionAt(ident.end)),
+        range,
       };
     }
-    const symbol = findSymbol(collectExclSymbols(text), ident.name, offset);
-    if (symbol) {
-      const kindLabel =
-        symbol.kind === 'function'
-          ? '函数'
-          : symbol.kind === 'type'
-            ? '类型别名'
-            : symbol.kind === 'macro'
-              ? '宏'
-              : symbol.kind === 'parameter'
-                ? '参数'
-                : '变量';
-      return {
-        contents: {
-          kind: MarkupKind.Markdown,
-          value: `**${kindLabel}** \`${symbol.name}\`\n\n${symbol.detail || ''}`,
-        },
-        range: Range.create(doc.positionAt(ident.start), doc.positionAt(ident.end)),
-      };
-    }
+  }
+
+  const symbol = findSymbol(collectExclSymbols(text), ident.name, offset);
+  if (symbol) {
+    const kindLabel =
+      symbol.kind === 'function'
+        ? '函数'
+        : symbol.kind === 'type'
+          ? '类型别名'
+          : symbol.kind === 'macro'
+            ? '宏'
+            : symbol.kind === 'parameter'
+              ? '参数'
+              : '变量';
+    return {
+      contents: {
+        kind: MarkupKind.Markdown,
+        value: `**${kindLabel}** \`${symbol.name}\`\n\n${symbol.detail || ''}`,
+      },
+      range,
+    };
+  }
+
+  // 未分类时保持原有兜底：内建函数/类型/关键字/变量。
+  const builtin = EXCL_BUILTINS[ident.name];
+  if (builtin) {
+    return {
+      contents: {
+        kind: MarkupKind.Markdown,
+        value: `\`\`\`excl\n${builtin.signature}\n\`\`\`\n\n${builtin.summary}`,
+      },
+      range,
+    };
+  }
+  const typeDoc = EXCL_TYPES[ident.name];
+  if (typeDoc) {
+    return { contents: { kind: MarkupKind.Markdown, value: `**${ident.name}**\n\n${typeDoc}` }, range };
+  }
+  if (EXCL_KEYWORD_INFO[ident.name]) {
+    return {
+      contents: { kind: MarkupKind.Markdown, value: `**${ident.name}**\n\n${EXCL_KEYWORD_INFO[ident.name]}` },
+      range,
+    };
   }
   return null;
 }
@@ -962,6 +1040,413 @@ function hoverXcl(doc: TextDocument, position: Position): Hover | null {
 }
 
 /* ================================================================== *
+ * 语义高亮（上下文感知）
+ * ================================================================== */
+
+const SEMANTIC_TOKEN_TYPES = [
+  'dictionaryWord',
+  'builtinFunction',
+  'xclModifier',
+  'variable',
+  'parameter',
+  'function',
+  'type',
+  'keyword',
+  'property',
+  'macro',
+  'wordLiteral',
+] as const;
+type SemanticTokenKind = (typeof SEMANTIC_TOKEN_TYPES)[number];
+const SEMANTIC_TOKEN_TYPE_INDEX = Object.fromEntries(
+  SEMANTIC_TOKEN_TYPES.map((type, index) => [type, index]),
+) as Record<SemanticTokenKind, number>;
+const SEMANTIC_TOKEN_MODIFIERS = ['defaultLibrary', 'declaration'];
+const DEFAULT_LIBRARY_MOD = 1;
+
+interface ClassifiedToken {
+  line: number;
+  character: number;
+  length: number;
+  kind: SemanticTokenKind;
+  start: number;
+  end: number;
+  word: string;
+}
+
+function tokenText(token: Token): string {
+  return token.raw ?? token.value;
+}
+
+function tokensAdjacent(a: Token, b: Token): boolean {
+  return a.line === b.line && a.col + tokenText(a).length === b.col;
+}
+
+function isPunctToken(token: Token | undefined, value: string): boolean {
+  return Boolean(token && token.type === 'punct' && token.value === value);
+}
+
+function isPunctValue(token: Token | undefined, values: readonly string[]): boolean {
+  return Boolean(token && token.type === 'punct' && values.includes(token.value));
+}
+
+function scanExclTypeAtom(tokens: Token[], start: number): number {
+  let i = start;
+  const tok = tokens[i];
+  if (!tok) return -1;
+  if (isPunctToken(tok, '(')) {
+    const inner = scanExclTypeExpr(tokens, i + 1);
+    if (inner < 0) return -1;
+    i = inner;
+    if (isPunctToken(tokens[i], ')')) i += 1;
+    else return -1;
+  } else if (tok.type === 'ident') {
+    i += 1;
+    if (isPunctToken(tokens[i], '<')) {
+      i += 1;
+      const inner = scanExclTypeExpr(tokens, i);
+      if (inner < 0) return -1;
+      i = inner;
+      if (isPunctToken(tokens[i], '>')) i += 1;
+      else return -1;
+    }
+  } else {
+    return -1;
+  }
+  while (isPunctToken(tokens[i], '[')) {
+    i += 1;
+    if (isPunctToken(tokens[i], ']')) {
+      i += 1;
+    } else {
+      if (tokens[i]?.type !== 'number') return -1;
+      i += 1;
+      if (isPunctToken(tokens[i], ']')) i += 1;
+      else return -1;
+    }
+  }
+  return i;
+}
+
+function scanExclTypeExpr(tokens: Token[], start: number): number {
+  let i = scanExclTypeAtom(tokens, start);
+  if (i < 0) return -1;
+  while (isPunctToken(tokens[i], '|')) {
+    const next = scanExclTypeAtom(tokens, i + 1);
+    if (next < 0) break;
+    i = next;
+  }
+  return i;
+}
+
+function isFnLiteralStart(tokens: Token[], index: number): boolean {
+  const fnTok = tokens[index];
+  const open = tokens[index + 1];
+  if (!fnTok || fnTok.type !== 'ident' || fnTok.value !== 'fn') return false;
+  if (!open || !isPunctToken(open, '(') || !tokensAdjacent(fnTok, open)) return false;
+  let depth = 0;
+  for (let j = index + 1; j < tokens.length; j += 1) {
+    if (isPunctToken(tokens[j], '(')) depth += 1;
+    else if (isPunctToken(tokens[j], ')')) {
+      depth -= 1;
+      if (depth === 0) return false;
+    } else if (depth === 1 && isPunctToken(tokens[j], '{')) {
+      // EXCL 函数字面量语法：fn(params { body })
+      return true;
+    }
+  }
+  return false;
+}
+
+function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): ClassifiedToken[] {
+  const tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  if (tokens.length === 0) return [];
+  const lineStarts = lineStartsOf(text);
+  const tokenOffset = (token: Token): number => (lineStarts[token.line - 1] ?? 0) + (token.col - 1);
+  const lineStart = (line: number): number => lineStarts[line - 1] ?? 0;
+
+  // 1. 标记类型标注上下文：`name:Type`、`type<Type>("Name")`、函数参数等。
+  const typeIndices = new Set<number>();
+  const keywordTypeIndices = new Set<number>();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (isPunctToken(tok, ':')) {
+      const end = scanExclTypeExpr(tokens, i + 1);
+      if (end > i + 1) {
+        for (let k = i + 1; k < end; k += 1) {
+          if (tokens[k].type === 'ident') typeIndices.add(k);
+        }
+        i = end - 1;
+      }
+    } else if (
+      tok.type === 'ident' &&
+      tok.value === 'type' &&
+      isPunctToken(tokens[i + 1], '<') &&
+      tokensAdjacent(tok, tokens[i + 1])
+    ) {
+      keywordTypeIndices.add(i);
+      const end = scanExclTypeExpr(tokens, i + 2);
+      if (end > i + 2) {
+        for (let k = i + 2; k < end; k += 1) {
+          if (tokens[k].type === 'ident') typeIndices.add(k);
+        }
+        i = Math.max(i, end - 1);
+      }
+    }
+  }
+
+  // 2. 括号配对与函数参数名、修饰符位置。
+  const parenMatch = new Map<number, number>();
+  const parenStack: number[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (isPunctToken(tokens[i], '(')) parenStack.push(i);
+    else if (isPunctToken(tokens[i], ')')) {
+      const open = parenStack.pop();
+      if (open !== undefined) parenMatch.set(i, open);
+    }
+  }
+  const closingCallName = new Map<number, string>();
+  for (const [close, open] of parenMatch) {
+    const before = tokens[open - 1];
+    if (before && before.type === 'ident' && tokensAdjacent(before, tokens[open])) {
+      closingCallName.set(close, before.value);
+    }
+  }
+  const paramIndices = new Set<number>();
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (isFnLiteralStart(tokens, i)) {
+      let depth = 0;
+      for (let j = i + 1; j < tokens.length; j += 1) {
+        if (isPunctToken(tokens[j], '(')) depth += 1;
+        else if (isPunctToken(tokens[j], ')')) {
+          depth -= 1;
+          if (depth === 0) break;
+        } else if (depth === 1 && isPunctToken(tokens[j], '{')) {
+          break; // 参数列表结束，后面是函数体
+        } else if (depth === 1 && tokens[j].type === 'ident') {
+          const next = tokens[j + 1];
+          if (next && isPunctToken(next, ':') && tokensAdjacent(tokens[j], next)) {
+            paramIndices.add(j);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. 声明符号（变量/函数/参数/宏）与宏名。
+  const symbols = collectExclSymbols(text);
+  const declaredKinds = new Map<string, ExclSymbol['kind']>();
+  for (const symbol of symbols) {
+    const col = symbol.offset - lineStart(symbol.line) + 1;
+    declaredKinds.set(`${symbol.line}:${col}`, symbol.kind);
+  }
+  const macroNames = new Set(symbols.filter((symbol) => symbol.kind === 'macro').map((symbol) => symbol.name));
+
+  const braceKinds: boolean[] = []; // true 表示对象字面量，false 表示语句块
+  const insideObject = (): boolean => braceKinds[braceKinds.length - 1] === true;
+  const braceIsObject = (index: number): boolean => {
+    const prev = tokens[index - 1];
+    if (!prev) return false;
+    if (isPunctToken(prev, ')')) {
+      const open = parenMatch.get(index - 1);
+      const beforeOpen = open === undefined ? undefined : tokens[open - 1];
+      if (beforeOpen && beforeOpen.type === 'ident' && beforeOpen.value === 'fn') return false;
+    }
+    if (prev.line < tokens[index].line) {
+      return isPunctValue(prev, ['=', '(', '[', ',', '|']);
+    }
+    return isPunctValue(prev, ['=', '(', '[', ',', '|']);
+  };
+  const modifierAllowedAt = (index: number, value: string): boolean => {
+    if (!MODIFIERS.includes(value)) return false;
+    const next = tokens[index + 1];
+    if (!next || !isPunctToken(next, ')')) return false;
+    const callName = closingCallName.get(index + 1);
+    if (!callName) return false;
+    return (modifiersFor(callName) as string[]).includes(value);
+  };
+
+  const result: ClassifiedToken[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (isPunctToken(tok, '{')) {
+      braceKinds.push(braceIsObject(i));
+      continue;
+    }
+    if (isPunctToken(tok, '}')) {
+      braceKinds.pop();
+      continue;
+    }
+    if (tok.type !== 'ident') continue;
+    const prev = tokens[i - 1];
+    const next = tokens[i + 1];
+    const prevTight = Boolean(prev && tokensAdjacent(prev, tok));
+    const nextTight = Boolean(next && tokensAdjacent(tok, next));
+    const posKey = `${tok.line}:${tok.col}`;
+    const declaredKind = declaredKinds.get(posKey);
+    let kind: SemanticTokenKind | undefined;
+
+    if (typeIndices.has(i)) kind = 'type';
+    else if (keywordTypeIndices.has(i)) kind = 'keyword';
+    else if (tok.value === 'true' || tok.value === 'false' || tok.value === 'newline' || tok.value === 'return') {
+      kind = 'keyword';
+    } else if (tok.value === 'fn' && isFnLiteralStart(tokens, i)) {
+      kind = 'keyword';
+    } else if (prev && prevTight && isPunctToken(prev, '$')) {
+      kind = 'variable';
+    } else if (prev && prevTight && isPunctToken(prev, '.')) {
+      kind = 'property';
+    } else if (insideObject() && next && nextTight && isPunctToken(next, '=')) {
+      kind = 'property';
+    } else if (paramIndices.has(i) || declaredKind === 'parameter') {
+      kind = 'parameter';
+    } else if (declaredKind === 'function') {
+      kind = 'function';
+    } else if (declaredKind === 'variable') {
+      kind = 'variable';
+    } else if (macroNames.has(tok.value)) {
+      kind = 'macro';
+    } else if (modifierAllowedAt(i, tok.value)) {
+      kind = 'xclModifier';
+    } else if (next && nextTight && isPunctValue(next, [':', '=', ':='])) {
+      kind = 'variable';
+    } else if (next && nextTight && isPunctToken(next, '(')) {
+      kind = EXCL_BUILTINS[tok.value] ? 'builtinFunction' : 'function';
+    } else if (dict.get(tok.value)) {
+      kind = 'dictionaryWord';
+    } else {
+      kind = 'wordLiteral';
+    }
+
+    const start = tokenOffset(tok);
+    const end = start + tokenText(tok).length;
+    result.push({ line: tok.line - 1, character: tok.col - 1, length: tokenText(tok).length, kind, start, end, word: tok.value });
+  }
+  return result;
+}
+
+interface XclFrame {
+  name: string;
+  argCount: number;
+  mods: string[];
+  modSeen: boolean;
+}
+
+function classifyXclTokens(doc: TextDocument, text: string, dict: Dictionary): ClassifiedToken[] {
+  const result: ClassifiedToken[] = [];
+  const stack: XclFrame[] = [];
+  const completeParent = (): void => {
+    const frame = stack[stack.length - 1];
+    if (frame) frame.argCount += 1;
+  };
+  const tokenRe = /[A-Za-z0-9_.]+|[+-]?\d+(?:\.\d+)?|[()|]/y;
+  const pushToken = (start: number, raw: string, kind: SemanticTokenKind): void => {
+    const pos = doc.positionAt(start);
+    result.push({
+      line: pos.line,
+      character: pos.character,
+      length: raw.length,
+      kind,
+      start,
+      end: start + raw.length,
+      word: raw,
+    });
+  };
+  let pos = 0;
+  let pendingCall: string | null = null;
+  while (pos < text.length) {
+    if (/\s/.test(text[pos])) {
+      pos += 1;
+      continue;
+    }
+    tokenRe.lastIndex = pos;
+    const match = tokenRe.exec(text);
+    if (!match) {
+      pos += 1;
+      continue;
+    }
+    const raw = match[0];
+    const start = pos;
+    const end = pos + raw.length;
+    pos = end;
+
+    if (raw === '(') {
+      const name = pendingCall ?? '';
+      pendingCall = null;
+      stack.push({ name, argCount: 0, mods: modifiersFor(name), modSeen: false });
+      continue;
+    }
+    if (raw === ')') {
+      const frame = stack.pop();
+      if (frame) completeParent();
+      continue;
+    }
+    if (raw === '|') {
+      completeParent();
+      continue;
+    }
+
+    const isCall = text[end] === '(';
+    if (isCall) {
+      pendingCall = raw;
+      if (DSL_FUNCTIONS.includes(raw)) pushToken(start, raw, 'builtinFunction');
+      continue;
+    }
+
+    const frame = stack[stack.length - 1];
+    if (frame && frame.mods.length > 0 && frame.argCount === 2 && !frame.modSeen && frame.mods.includes(raw)) {
+      frame.modSeen = true;
+      pushToken(start, raw, 'xclModifier');
+      continue;
+    }
+
+    const pureNumber = /^[+-]?\d+(?:\.\d+)?$/.test(raw);
+    if (frame && frame.name === 'exp' && frame.argCount === 1) {
+      // exp 的第二个参数是数字，不计入词典文字高亮。
+      completeParent();
+      continue;
+    }
+    if (pureNumber) {
+      if (dict.get(raw)) pushToken(start, raw, 'dictionaryWord');
+      completeParent();
+      continue;
+    }
+    if (dict.get(raw)) pushToken(start, raw, 'dictionaryWord');
+    completeParent();
+  }
+  return result;
+}
+
+function findClassifiedAt(classified: ClassifiedToken[], offset: number): ClassifiedToken | undefined {
+  for (const token of classified) {
+    if (offset >= token.start && offset < token.end) return token;
+  }
+  return undefined;
+}
+
+function semanticTokensFor(doc: TextDocument) {
+  try {
+    const dict = dictionary();
+    const text = doc.getText();
+    const classified =
+      doc.languageId === 'excl'
+        ? classifyExclTokens(doc, text, dict)
+        : doc.languageId === 'xcl'
+          ? classifyXclTokens(doc, text, dict)
+          : [];
+    const builder = new SemanticTokensBuilder();
+    for (const token of classified) {
+      const modifiers =
+        token.kind === 'dictionaryWord' || token.kind === 'builtinFunction' || token.kind === 'xclModifier'
+          ? DEFAULT_LIBRARY_MOD
+          : 0;
+      builder.push(token.line, token.character, token.length, SEMANTIC_TOKEN_TYPE_INDEX[token.kind], modifiers);
+    }
+    return builder.build();
+  } catch {
+    return { data: [] as number[] };
+  }
+}
+
+/* ================================================================== *
  * LSP 生命周期
  * ================================================================== */
 
@@ -979,6 +1464,13 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
       definitionProvider: true,
       renameProvider: { prepareProvider: true },
       documentSymbolProvider: true,
+      semanticTokensProvider: {
+        legend: {
+          tokenTypes: [...SEMANTIC_TOKEN_TYPES],
+          tokenModifiers: [...SEMANTIC_TOKEN_MODIFIERS],
+        },
+        full: true,
+      },
     },
   };
 });
@@ -1032,6 +1524,13 @@ connection.onDocumentSymbol((params) => {
   if (!doc) return [];
   if (doc.languageId === 'excl') return documentSymbolsExcl(doc);
   return [];
+});
+
+connection.onRequest('textDocument/semanticTokens/full', (params: { textDocument: { uri: string } }) => {
+  const doc = documents.get(params.textDocument.uri);
+  if (!doc) return { data: [] as number[] };
+  if (doc.languageId !== 'excl' && doc.languageId !== 'xcl') return { data: [] as number[] };
+  return semanticTokensFor(doc);
 });
 
 documents.onDidOpen((event) => validate(event.document));

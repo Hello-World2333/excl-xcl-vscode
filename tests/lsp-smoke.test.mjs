@@ -87,7 +87,7 @@ class LspClient {
 async function setup() {
   const client = new LspClient();
   client.proc.on('exit', () => {});
-  await client.request('initialize', {
+  client.initializeResult = await client.request('initialize', {
     processId: process.pid,
     rootUri: null,
     capabilities: {},
@@ -95,6 +95,22 @@ async function setup() {
   });
   client.notify('initialized', {});
   return client;
+}
+
+function decodeSemanticTokens(tokens, tokenTypes) {
+  let line = 0;
+  let character = 0;
+  const result = [];
+  for (let i = 0; i + 4 < tokens.data.length; i += 5) {
+    const deltaLine = tokens.data[i];
+    const deltaStart = tokens.data[i + 1];
+    const length = tokens.data[i + 2];
+    const type = tokens.data[i + 3];
+    line += deltaLine;
+    character = deltaLine === 0 ? character + deltaStart : deltaStart;
+    result.push({ line, character, length, type: tokenTypes[type] });
+  }
+  return result;
 }
 
 test('EXCL LSP: diagnostics, completion, definition, rename, document symbols', async () => {
@@ -233,6 +249,116 @@ test('XCL LSP: modifier completion', async () => {
     });
     const labels = completion.items.map((item) => item.label);
     assert.deepEqual(labels.sort(), ['eq', 'first', 'second', 'spaced', 'tight', 'tighter'].sort());
+  } finally {
+    await client.close();
+  }
+});
+
+
+test('EXCL LSP: context-aware semantic highlighting, dictionary completion and hover', async () => {
+  const client = await setup();
+  try {
+    const legend = client.initializeResult.capabilities.semanticTokensProvider?.legend;
+    assert.ok(legend, 'semantic tokens capability present');
+    assert.ok(legend.tokenTypes.includes('dictionaryWord'));
+    const uri = pathToFileURL('/tmp/excl-semantic.excl').href;
+    const text = [
+      'number:word=word',
+      'x=number',
+      '$o={ number="b" word=number }',
+      'lr(me water tight)',
+      'type<Array<word>>("MyType")',
+      'y:MyType=word',
+      'n:number=number',
+      'f=fn(a:number { number:word=number })',
+      '',
+    ].join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const semantic = await client.request('textDocument/semanticTokens/full', { textDocument: { uri } });
+    const tokens = decodeSemanticTokens(semantic, legend.tokenTypes);
+    const lineKinds = (line) => tokens.filter((token) => token.line === line).map((token) => `${token.character}:${token.length}:${token.type}`);
+    assert.deepEqual(lineKinds(0), ['0:6:variable', '7:4:type', '12:4:dictionaryWord']);
+    assert.deepEqual(lineKinds(1), ['0:1:variable', '2:6:dictionaryWord']);
+    assert.deepEqual(lineKinds(2), ['1:1:variable', '5:6:property', '16:4:property', '21:6:dictionaryWord']);
+    assert.deepEqual(lineKinds(3), ['0:2:builtinFunction', '3:2:dictionaryWord', '6:5:dictionaryWord', '12:5:xclModifier']);
+    assert.deepEqual(lineKinds(4), ['0:4:keyword', '5:5:type', '11:4:type']);
+    assert.deepEqual(lineKinds(5), ['0:1:variable', '2:6:type', '9:4:dictionaryWord']);
+    assert.deepEqual(lineKinds(6), ['0:1:variable', '2:6:type', '9:6:dictionaryWord']);
+    // inline 函数体中的 number:word 声明仍应识别为变量/类型，而不是按关键字着色。
+    assert.deepEqual(lineKinds(7), [
+      '0:1:function',
+      '2:2:keyword',
+      '5:1:parameter',
+      '7:6:type',
+      '16:6:variable',
+      '23:4:type',
+      '28:6:dictionaryWord',
+    ]);
+
+    const literalHover = await client.request('textDocument/hover', {
+      textDocument: { uri },
+      position: { line: 1, character: 3 },
+    });
+    assert.ok(literalHover.contents.value.includes('数'), 'literal number hover shows dictionary entry');
+    assert.ok(!literalHover.contents.value.includes('数值类型'), 'literal number is not treated as a type');
+    const typeHover = await client.request('textDocument/hover', {
+      textDocument: { uri },
+      position: { line: 6, character: 3 },
+    });
+    assert.ok(typeHover.contents.value.includes('数值类型'), 'type annotation hover shows type doc');
+    const literalNumberHover = await client.request('textDocument/hover', {
+      textDocument: { uri },
+      position: { line: 6, character: 10 },
+    });
+    assert.ok(literalNumberHover.contents.value.includes('数'), 'literal number hover shows dictionary entry');
+    assert.ok(!literalNumberHover.contents.value.includes('数值类型'), 'literal number hover is not type doc');
+
+    // 字典文字补全：英文前缀应出现 water。
+    const dictUri = pathToFileURL('/tmp/excl-dict-completion.excl').href;
+    const waitDict = client.waitDiagnostics(dictUri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: dictUri, languageId: 'excl', version: 1, text: 'x=wa' },
+    });
+    await waitDict;
+    const dictCompletion = await client.request('textDocument/completion', {
+      textDocument: { uri: dictUri },
+      position: { line: 0, character: 4 },
+    });
+    assert.ok(dictCompletion.items.some((item) => item.label === 'water'), 'EXCL completion suggests dictionary word');
+  } finally {
+    await client.close();
+  }
+});
+
+test('XCL LSP: semantic tokens use dictionary and modifier positions', async () => {
+  const client = await setup();
+  try {
+    const legend = client.initializeResult.capabilities.semanticTokensProvider?.legend;
+    const uri = pathToFileURL('/tmp/xcl-semantic.xcl').href;
+    const text = ['lr(me water tight)', 'me tight', 'line()', 'line', 'exp(water 2)', ''].join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'xcl', version: 1, text },
+    });
+    await wait;
+    const semantic = await client.request('textDocument/semanticTokens/full', { textDocument: { uri } });
+    const tokens = decodeSemanticTokens(semantic, legend.tokenTypes);
+    const lineKinds = (line) => tokens.filter((token) => token.line === line).map((token) => `${token.character}:${token.length}:${token.type}`);
+    assert.deepEqual(lineKinds(0), ['0:2:builtinFunction', '3:2:dictionaryWord', '6:5:dictionaryWord', '12:5:xclModifier']);
+    assert.deepEqual(lineKinds(1), ['0:2:dictionaryWord', '3:5:dictionaryWord']);
+    assert.deepEqual(lineKinds(2), ['0:4:builtinFunction']);
+    assert.deepEqual(lineKinds(3), ['0:4:dictionaryWord']);
+    assert.deepEqual(lineKinds(4), ['0:3:builtinFunction', '4:5:dictionaryWord']);
+
+    const wordCompletion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 1, character: 0 },
+    });
+    assert.ok(wordCompletion.items.some((item) => item.label === 'water'), 'XCL completion includes dictionary words');
   } finally {
     await client.close();
   }

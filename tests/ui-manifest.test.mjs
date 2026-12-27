@@ -1,0 +1,25 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+
+test('manifest registers editor title buttons and shortcuts for all three tools', () => {
+  const commands = pkg.contributes.commands.map((item) => item.command);
+  assert.deepEqual(
+    [...commands].sort(),
+    ['exclXcl.openConverter', 'exclXcl.openPreview', 'exclXcl.searchXwikiGlyphs'].sort(),
+  );
+  for (const command of commands) {
+    assert.ok(pkg.contributes.menus['editor/title'].some((item) => item.command === command), `editor/title has ${command}`);
+    assert.ok(pkg.contributes.keybindings.some((item) => item.command === command), `keybindings has ${command}`);
+    assert.ok(pkg.activationEvents.includes(`onCommand:${command}`), `activationEvents has ${command}`);
+  }
+  assert.equal(pkg.contributes.configurationDefaults['[excl]']['editor.semanticHighlighting.enabled'], true);
+  assert.equal(pkg.contributes.configurationDefaults['[xcl]']['editor.semanticHighlighting.enabled'], true);
+  assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'excl' && item.scopes.dictionaryWord));
+  assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'xcl' && item.scopes.dictionaryWord));
+});

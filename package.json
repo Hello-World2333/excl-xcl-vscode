@@ -1,8 +1,8 @@
 {
   "name": "excl-xcl-vscode",
   "displayName": "EXCL / XCL 语言工具",
-  "description": "EXCL 与 XCL 的语法高亮、LSP（诊断/补全/跳转定义/重命名/悬停/文档符号）以及兴语换算器和 XWiki 自造字搜索。",
-  "version": "0.1.0",
+  "description": "EXCL 与 XCL 的语法高亮、LSP（诊断/补全/跳转定义/重命名/悬停/文档符号）、实时预览、兴语换算器和 XWiki 自造字搜索。",
+  "version": "0.1.1",
   "publisher": "linyun-host",
   "license": "MIT",
   "engines": {
@@ -77,21 +77,38 @@
     "commands": [
       {
         "command": "exclXcl.openPreview",
-        "title": "EXCL/XCL: 打开实时预览",
-        "category": "EXCL / XCL"
+        "title": "打开实时预览",
+        "category": "EXCL/XCL",
+        "icon": "$(preview)"
       },
       {
         "command": "exclXcl.openConverter",
-        "title": "EXCL/XCL: 打开换算器",
-        "category": "EXCL / XCL"
+        "title": "打开换算器",
+        "category": "EXCL/XCL",
+        "icon": "$(symbol-operator)"
       },
       {
         "command": "exclXcl.searchXwikiGlyphs",
-        "title": "EXCL/XCL: 搜索 XWiki 自造字",
-        "category": "EXCL / XCL"
+        "title": "搜索 XWiki 自造字",
+        "category": "EXCL/XCL",
+        "icon": "$(search)"
       }
     ],
     "menus": {
+      "editor/title": [
+        {
+          "command": "exclXcl.openPreview",
+          "group": "navigation@10"
+        },
+        {
+          "command": "exclXcl.openConverter",
+          "group": "navigation@11"
+        },
+        {
+          "command": "exclXcl.searchXwikiGlyphs",
+          "group": "navigation@12"
+        }
+      ],
       "editor/context": [
         {
           "command": "exclXcl.openPreview",
@@ -100,12 +117,10 @@
         },
         {
           "command": "exclXcl.openConverter",
-          "when": "editorLangId == excl || editorLangId == xcl",
           "group": "navigation@20"
         },
         {
           "command": "exclXcl.searchXwikiGlyphs",
-          "when": "editorLangId == excl || editorLangId == xcl",
           "group": "navigation@21"
         }
       ]
@@ -114,14 +129,17 @@
       {
         "command": "exclXcl.openPreview",
         "key": "ctrl+alt+v",
-        "mac": "cmd+alt+v",
-        "when": "editorLangId == excl || editorLangId == xcl"
+        "mac": "cmd+alt+v"
       },
       {
         "command": "exclXcl.openConverter",
         "key": "ctrl+alt+u",
-        "mac": "cmd+alt+u",
-        "when": "editorLangId == excl || editorLangId == xcl"
+        "mac": "cmd+alt+u"
+      },
+      {
+        "command": "exclXcl.searchXwikiGlyphs",
+        "key": "ctrl+alt+f",
+        "mac": "cmd+alt+f"
       }
     ],
     "configuration": {
@@ -142,6 +160,74 @@
           "default": "https://ipv4.linyun.host:62343/proxy/linyun/xwiki/",
           "description": "XWiki 公开 API 基地址（以 / 结尾），用于“搜索 XWiki 自造字”。"
         }
+      }
+    },
+    "semanticTokenScopes": [
+      {
+        "language": "excl",
+        "scopes": {
+          "dictionaryWord": [
+            "support.constant.excl",
+            "constant.language.word.dictionary.excl"
+          ],
+          "builtinFunction": [
+            "support.function.builtin.excl"
+          ],
+          "xclModifier": [
+            "storage.modifier.excl"
+          ],
+          "variable": [
+            "variable.other.excl"
+          ],
+          "parameter": [
+            "variable.parameter.excl"
+          ],
+          "function": [
+            "entity.name.function.excl"
+          ],
+          "type": [
+            "support.type.excl",
+            "entity.name.type.excl"
+          ],
+          "keyword": [
+            "keyword.control.excl"
+          ],
+          "property": [
+            "variable.other.property.excl"
+          ],
+          "macro": [
+            "entity.name.macro.excl"
+          ],
+          "wordLiteral": [
+            "constant.language.word.excl"
+          ]
+        }
+      },
+      {
+        "language": "xcl",
+        "scopes": {
+          "dictionaryWord": [
+            "support.constant.xcl",
+            "constant.language.word.xcl"
+          ],
+          "builtinFunction": [
+            "support.function.builtin.xcl"
+          ],
+          "xclModifier": [
+            "storage.modifier.xcl"
+          ],
+          "wordLiteral": [
+            "variable.other.word.xcl"
+          ]
+        }
+      }
+    ],
+    "configurationDefaults": {
+      "[excl]": {
+        "editor.semanticHighlighting.enabled": true
+      },
+      "[xcl]": {
+        "editor.semanticHighlighting.enabled": true
       }
     }
   },
