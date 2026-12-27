@@ -117,14 +117,21 @@ test('EXCL LSP: diagnostics, completion, definition, rename, document symbols', 
   const client = await setup();
   try {
   const uri = pathToFileURL('/tmp/excl-smoke.excl').href;
-  const text = 'x=1\nprint($x)\n$y\nxx:Array=[]\n';
+  const text = 'x=1\nprint($x)\n$y\nxx:Array=[]\nn:number=word\n';
   const wait = client.waitDiagnostics(uri);
   client.notify('textDocument/didOpen', {
     textDocument: { uri, languageId: 'excl', version: 1, text },
   });
   const diagnostics = await wait;
-  assert.ok(diagnostics.some((d) => d.message.includes('未定义的变量：y')), JSON.stringify(diagnostics));
-  assert.ok(diagnostics.some((d) => d.message.includes('Array 类型缺少泛型参数')), JSON.stringify(diagnostics));
+  const undefinedVar = diagnostics.find((d) => d.message.includes('未定义的变量：y'));
+  assert.ok(undefinedVar, JSON.stringify(diagnostics));
+  assert.deepEqual(undefinedVar.range, { start: { line: 2, character: 0 }, end: { line: 2, character: 2 } });
+  const missingGeneric = diagnostics.find((d) => d.message.includes('Array 类型缺少泛型参数'));
+  assert.ok(missingGeneric, JSON.stringify(diagnostics));
+  assert.deepEqual(missingGeneric.range, { start: { line: 3, character: 3 }, end: { line: 3, character: 8 } });
+  const mismatch = diagnostics.find((d) => d.message.includes('不能将类型 word 赋值给 number'));
+  assert.ok(mismatch, JSON.stringify(diagnostics));
+  assert.deepEqual(mismatch.range, { start: { line: 4, character: 9 }, end: { line: 4, character: 13 } });
 
   const completion = await client.request('textDocument/completion', {
     textDocument: { uri },

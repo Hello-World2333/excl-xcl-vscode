@@ -13,6 +13,7 @@ export interface Token {
 export interface LexDiagnostic {
   line: number;
   col: number;
+  length?: number;
   message: string;
 }
 
@@ -75,7 +76,7 @@ export function lex(source: string): LexResult {
         return { value: out, raw: source.slice(start, i) };
       }
       if (ch === '\n') {
-        diagnostics.push({ line: startLine, col: startCol, message: '字符串没有闭合' });
+        diagnostics.push({ line: startLine, col: startCol, length: Math.max(1, col - startCol), message: '字符串没有闭合' });
         return { value: out, raw: source.slice(start, i) };
       }
       if (ch === '\\') {
@@ -99,7 +100,7 @@ export function lex(source: string): LexResult {
       out += ch;
       advance();
     }
-    diagnostics.push({ line: startLine, col: startCol, message: '字符串没有闭合' });
+    diagnostics.push({ line: startLine, col: startCol, length: Math.max(1, col - startCol), message: '字符串没有闭合' });
     return { value: out, raw: source.slice(start, i) };
   };
 
@@ -145,7 +146,7 @@ export function lex(source: string): LexResult {
         }
         advance();
       }
-      if (!closed) diagnostics.push({ line: startLine, col: startCol, message: '块注释没有闭合' });
+      if (!closed) diagnostics.push({ line: startLine, col: startCol, length: Math.max(1, col - startCol), message: '块注释没有闭合' });
       continue;
     }
 
@@ -159,14 +160,14 @@ export function lex(source: string): LexResult {
       advance(end - i);
       const body = directiveText.slice('#define'.length).trim();
       if (!body) {
-        diagnostics.push({ line: startLine, col: startCol, message: '#define 缺少宏名' });
+        diagnostics.push({ line: startLine, col: startCol, length: 7, message: '#define 缺少宏名' });
         continue;
       }
       const sub = lex(body);
       for (const d of sub.diagnostics) diagnostics.push({ ...d, line: startLine, col: startCol });
       const parts = sub.tokens.filter((t) => t.type !== 'eof');
       if (parts.length === 0) {
-        diagnostics.push({ line: startLine, col: startCol, message: '#define 缺少宏名' });
+        diagnostics.push({ line: startLine, col: startCol, length: 7, message: '#define 缺少宏名' });
         continue;
       }
       // 宏名是 #define 后、第一段空白前的连续记号序列（可含多个紧贴标点，如 ::、:::、->）。
@@ -182,7 +183,7 @@ export function lex(source: string): LexResult {
       const replacement = parts.slice(keyTokens.length).map(cloneToken);
       const key = keyTokens.map((t) => t.raw ?? t.value).join('');
       if (replacement.length === 0) {
-        diagnostics.push({ line: startLine, col: startCol, message: `#define ${key} 缺少替换内容` });
+        diagnostics.push({ line: startLine, col: startCol, length: Math.max(1, directiveText.length), message: `#define ${key} 缺少替换内容` });
         continue;
       }
       const tokenSig = (t: Token) => `${t.type}:${t.raw ?? t.value}`;
@@ -211,6 +212,7 @@ export function lex(source: string): LexResult {
         diagnostics.push({
           line: startLine,
           col: startCol,
+          length: Math.max(1, directiveText.length),
           message: `#define ${key} 的替换内容包含宏名自身，会导致无限递归展开`,
         });
         continue;
@@ -246,7 +248,7 @@ export function lex(source: string): LexResult {
         }
         const num = Number(numText);
         if (!Number.isFinite(num)) {
-          diagnostics.push({ line: startLine, col: startCol, message: `无效数字：${raw}` });
+          diagnostics.push({ line: startLine, col: startCol, length: Math.max(1, raw.length), message: `无效数字：${raw}` });
         }
         // 数字后面紧跟标识符/数字说明词法边界不合法，但交给后续诊断。
         tokens.push({ type: 'number', value: raw, raw, num, line: startLine, col: startCol });
@@ -282,7 +284,7 @@ export function lex(source: string): LexResult {
       continue;
     }
 
-    diagnostics.push({ line, col, message: `未预期的符号：${JSON.stringify(ch)}` });
+    diagnostics.push({ line, col, length: 1, message: `未预期的符号：${JSON.stringify(ch)}` });
     advance();
   }
 

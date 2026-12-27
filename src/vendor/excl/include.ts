@@ -4,6 +4,7 @@ import path from 'node:path';
 export interface IncludeDiagnostic {
   line: number;
   col: number;
+  length?: number;
   message: string;
 }
 
@@ -112,6 +113,7 @@ export function expandIncludes(
         diagnostics.push({
           line: startLine,
           col: startCol,
+          length: Math.max(1, end - i),
           message: '#include 语法应为 #include "文件"',
         });
         advance(end - i);
@@ -125,6 +127,7 @@ export function expandIncludes(
         diagnostics.push({
           line: startLine,
           col: startCol,
+          length: Math.max(1, end - i),
           message: `#include 循环包含：${includeName}`,
         });
         advance(end - i);
@@ -140,6 +143,7 @@ export function expandIncludes(
         diagnostics.push({
           line: startLine,
           col: startCol,
+          length: Math.max(1, end - i),
           message: `#include 文件不存在：${includeName}`,
         });
         advance(end - i);

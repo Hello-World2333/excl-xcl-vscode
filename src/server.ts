@@ -355,14 +355,14 @@ function diagnosticRangeForLineCol(
   doc: TextDocument,
   line1: number,
   col1: number,
-  lengthHint = 1,
+  lengthHint = 0,
 ): Range {
   const line = Math.max(0, Math.min(line1 - 1, doc.lineCount - 1));
   const lineText = doc.getText().split('\n')[line] ?? '';
   const character = Math.max(0, Math.min(col1 - 1, lineText.length));
   const rest = lineText.slice(character);
   const token = /^[A-Za-z0-9_$|]+/.exec(rest)?.[0];
-  const length = Math.max(1, token ? token.length : lengthHint);
+  const length = lengthHint > 0 ? lengthHint : Math.max(1, token ? token.length : 1);
   return Range.create(line, character, line, Math.min(lineText.length, character + length));
 }
 
@@ -391,7 +391,7 @@ function validateExcl(doc: TextDocument, text: string): Diagnostic[] {
     source: 'excl',
     code: item.severity === 'warning' ? 'missing-dollar' : undefined,
     message: item.message,
-    range: diagnosticRangeForLineCol(doc, item.line, item.col),
+    range: diagnosticRangeForLineCol(doc, item.line, item.col, item.length ?? 0),
   }));
 }
 

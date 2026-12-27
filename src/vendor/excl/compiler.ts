@@ -10,6 +10,8 @@ import { expandIncludes, type IncludeDiagnostic } from './include.ts';
 export interface Diagnostic {
   line: number;
   col: number;
+  /** 诊断高亮长度（字符数），至少为 1。 */
+  length?: number;
   severity: 'error' | 'warning';
   message: string;
 }
@@ -40,11 +42,13 @@ export interface CompileResult {
 export class CompileError extends Error {
   line?: number;
   col?: number;
-  constructor(message: string, line?: number, col?: number) {
+  length?: number;
+  constructor(message: string, line?: number, col?: number, length?: number) {
     super(message);
     this.name = 'CompileError';
     this.line = line;
     this.col = col;
+    this.length = length;
   }
 }
 
@@ -63,11 +67,17 @@ export type PrimitiveName =
   | 'function'
   | 'object';
 
+export interface SourceLoc {
+  line?: number;
+  col?: number;
+  length?: number;
+}
+
 export type TypeNode =
-  | { kind: 'prim'; name: PrimitiveName }
-  | { kind: 'array'; elem: TypeNode; length?: number }
-  | { kind: 'union'; members: TypeNode[] }
-  | { kind: 'alias'; name: string };
+  | { kind: 'prim'; name: PrimitiveName; loc?: SourceLoc }
+  | { kind: 'array'; elem: TypeNode; length?: number; loc?: SourceLoc }
+  | { kind: 'union'; members: TypeNode[]; loc?: SourceLoc }
+  | { kind: 'alias'; name: string; loc?: SourceLoc };
 
 const PRIMITIVES = new Set<string>([
   'number',
@@ -108,29 +118,29 @@ export interface Param {
   variadic?: boolean;
   unnamed?: boolean;
   defaultExpr?: Expr;
-  line: number;
+  line: number; length?: number;
   col: number;
 }
 
 export type Expr =
-  | { kind: 'num'; raw: string; value: number; line: number; col: number }
-  | { kind: 'str'; value: string; line: number; col: number }
-  | { kind: 'bool'; value: boolean; line: number; col: number }
-  | { kind: 'null'; line: number; col: number }
-  | { kind: 'ident'; name: string; line: number; col: number }
-  | { kind: 'word'; name: string; line: number; col: number }
-  | { kind: 'var'; name: string; line: number; col: number }
-  | { kind: 'array'; elements: Expr[]; line: number; col: number }
+  | { kind: 'num'; raw: string; value: number; line: number; length?: number; col: number }
+  | { kind: 'str'; value: string; line: number; length?: number; col: number }
+  | { kind: 'bool'; value: boolean; line: number; length?: number; col: number }
+  | { kind: 'null'; line: number; length?: number; col: number }
+  | { kind: 'ident'; name: string; line: number; length?: number; col: number }
+  | { kind: 'word'; name: string; line: number; length?: number; col: number }
+  | { kind: 'var'; name: string; line: number; length?: number; col: number }
+  | { kind: 'array'; elements: Expr[]; line: number; length?: number; col: number }
   | {
       kind: 'object';
-      entries: { key: string; value: Expr; line: number; col: number }[];
-      line: number;
+      entries: { key: string; value: Expr; line: number; length?: number; col: number }[];
+      line: number; length?: number;
       col: number;
     }
-  | { kind: 'call'; callee: Expr; args: Expr[]; line: number; col: number }
-  | { kind: 'index'; target: Expr; index: Expr; line: number; col: number }
-  | { kind: 'fn'; params: Param[]; body: Stmt[]; line: number; col: number }
-  | { kind: 'typedecl'; typeExpr: TypeNode; name: string; line: number; col: number };
+  | { kind: 'call'; callee: Expr; args: Expr[]; line: number; length?: number; col: number }
+  | { kind: 'index'; target: Expr; index: Expr; line: number; length?: number; col: number }
+  | { kind: 'fn'; params: Param[]; body: Stmt[]; line: number; length?: number; col: number }
+  | { kind: 'typedecl'; typeExpr: TypeNode; name: string; line: number; length?: number; col: number };
 
 export type Stmt =
   | {
@@ -139,21 +149,21 @@ export type Stmt =
       op: '=' | ':=' | 'decl';
       typeAnn?: TypeNode;
       expr?: Expr;
-      line: number;
+      line: number; length?: number;
       col: number;
     }
   | {
       kind: 'assignTarget';
       target: Expr;
       expr: Expr;
-      line: number;
+      line: number; length?: number;
       col: number;
     }
-  | { kind: 'expr'; expr: Expr; line: number; col: number }
-  | { kind: 'topExpr'; expr: Expr; explicit: boolean; line: number; col: number }
-  | { kind: 'word'; name: string; line: number; col: number }
-  | { kind: 'blank'; line: number; col: number }
-  | { kind: 'block'; body: Stmt[]; line: number; col: number };
+  | { kind: 'expr'; expr: Expr; line: number; length?: number; col: number }
+  | { kind: 'topExpr'; expr: Expr; explicit: boolean; line: number; length?: number; col: number }
+  | { kind: 'word'; name: string; line: number; length?: number; col: number }
+  | { kind: 'blank'; line: number; length?: number; col: number }
+  | { kind: 'block'; body: Stmt[]; line: number; length?: number; col: number };
 
 /* ================================================================== *
  * 语法分析
@@ -217,8 +227,27 @@ class Parser {
     return prev ? this.areTokensAdjacent(prev, cur) : false;
   }
 
+  tokenLength(tok: Token): number {
+    if (tok.type === 'eof') return 1;
+    return Math.max(1, (tok.raw ?? tok.value).length);
+  }
+
+  nodeSpan(
+    start: { line: number; col: number; length?: number },
+    endTok: Token = this.tokens[Math.max(0, this.i - 1)] ?? this.peek(),
+  ): { line: number; col: number; length: number } {
+    if (endTok.line === start.line && start.line > 0) {
+      return {
+        line: start.line,
+        col: start.col,
+        length: Math.max(1, endTok.col + this.tokenLength(endTok) - start.col),
+      };
+    }
+    return { line: start.line, col: start.col, length: Math.max(1, start.length ?? 1) };
+  }
+
   error(message: string, tok: Token = this.peek()): CompileError {
-    return new CompileError(message, tok.line, tok.col);
+    return new CompileError(message, tok.line, tok.col, this.tokenLength(tok));
   }
 
   expectPunct(v: string): Token {
@@ -270,7 +299,13 @@ class Parser {
     }
     this.macroExpansions++;
     if (this.macroExpansions > this.maxMacroExpansions) {
-      throw this.error(`宏展开次数超过上限 ${this.maxMacroExpansions}，可能存在递归宏`, tok);
+      const keyLength = matched.keyTokens.reduce((sum, t) => sum + this.tokenLength(t), 0);
+      throw new CompileError(
+        `宏展开次数超过上限 ${this.maxMacroExpansions}，可能存在递归宏`,
+        tok.line,
+        tok.col,
+        Math.max(1, keyLength),
+      );
     }
     let macroCol = tok.col;
     const replacement = matched.replacement.map((t) => {
@@ -298,10 +333,13 @@ class Parser {
         stmts.push(this.parseTopStmt());
       } catch (e) {
         const err = e instanceof CompileError ? e : new CompileError(String(e));
-        const errLine = err.line ?? this.peek().line;
+        const fallbackTok = this.peek();
+        const errLine = err.line ?? fallbackTok.line;
+        const errCol = err.col ?? fallbackTok.col;
         this.diagnostics.push({
           line: errLine,
-          col: err.col ?? this.peek().col,
+          col: errCol,
+          length: Math.max(1, err.length ?? this.tokenLength(fallbackTok)),
           severity: 'error',
           message: err.message,
         });
@@ -335,12 +373,12 @@ class Parser {
       }
       // 顶层裸词：XCL 文字或模板字面量
       this.next();
-      return { kind: 'word', name: tok.value, line: tok.line, col: tok.col };
+      return { kind: 'word', name: tok.value, line: tok.line, col: tok.col, length: this.tokenLength(tok) };
     }
 
     if (tok.type === 'punct' && tok.value === '|') {
       this.next();
-      return { kind: 'blank', line: tok.line, col: tok.col };
+      return { kind: 'blank', line: tok.line, col: tok.col, length: 1 };
     }
 
     if (tok.type === 'punct' && tok.value === '$') {
@@ -350,18 +388,19 @@ class Parser {
     if (tok.type === 'punct' && tok.value === '{') {
       this.next();
       const body = this.parseBlockStmts();
-      this.expectPunct('}');
-      return { kind: 'block', body, line: tok.line, col: tok.col };
+      const close = this.expectPunct('}');
+      return { kind: 'block', body, ...this.nodeSpan(tok, close) };
     }
 
     if (tok.type === 'punct' && tok.value === '-') {
       this.next();
       return {
         kind: 'topExpr',
-        expr: { kind: 'null', line: tok.line, col: tok.col },
+        expr: { kind: 'null', line: tok.line, col: tok.col, length: 1 },
         explicit: true,
         line: tok.line,
         col: tok.col,
+        length: 1,
       };
     }
 
@@ -381,9 +420,10 @@ class Parser {
         throw this.error('赋值左侧必须是变量或下标', eq);
       }
       const value = this.parseExpr();
-      return { kind: 'assignTarget', target: expr, expr: value, line: expr.line, col: expr.col };
+      const span = this.nodeSpan({ line: expr.line, col: expr.col, length: expr.length });
+      return { kind: 'assignTarget', target: expr, expr: value, ...span };
     }
-    return { kind: 'topExpr', expr, explicit, line: start.line, col: start.col };
+    return { kind: 'topExpr', expr, explicit, ...this.nodeSpan(start) };
   }
 
   assertBindingName(tok: Token, what = '变量名'): void {
@@ -405,8 +445,7 @@ class Parser {
       name: nameTok.value,
       op,
       expr,
-      line: nameTok.line,
-      col: nameTok.col,
+      ...this.nodeSpan(nameTok),
     };
   }
 
@@ -436,8 +475,7 @@ class Parser {
       op: 'decl',
       typeAnn,
       expr,
-      line: nameTok.line,
-      col: nameTok.col,
+      ...this.nodeSpan(nameTok),
     };
   }
 
@@ -458,8 +496,8 @@ class Parser {
     if (tok.type === 'punct' && tok.value === '{') {
       this.next();
       const body = this.parseBlockStmts();
-      this.expectPunct('}');
-      return { kind: 'block', body, line: tok.line, col: tok.col };
+      const close = this.expectPunct('}');
+      return { kind: 'block', body, ...this.nodeSpan(tok, close) };
     }
 
     if (tok.type === 'ident') {
@@ -483,15 +521,15 @@ class Parser {
         throw this.error('赋值左侧必须是变量或下标', eq);
       }
       const value = this.parseExpr();
+      const span = this.nodeSpan({ line: expr.line, col: expr.col, length: expr.length });
       return {
         kind: 'assignTarget',
         target: expr,
         expr: value,
-        line: expr.line,
-        col: expr.col,
+        ...span,
       };
     }
-    return { kind: 'expr', expr, line: tok.line, col: tok.col };
+    return { kind: 'expr', expr, ...this.nodeSpan(tok) };
   }
 
   parseType(): TypeNode {
@@ -507,12 +545,14 @@ class Parser {
 
   parseTypeAtom(): TypeNode {
     let t: TypeNode;
+    const startTok = this.peek();
     if (this.isPunct('(')) {
       this.next();
       t = this.parseType();
       this.expectPunct(')');
     } else {
       const tok = this.expectIdent();
+      const atomLoc = { line: tok.line, col: tok.col, length: this.tokenLength(tok) };
       if (tok.value === 'Array') {
         if (!this.isPunct('<')) throw this.error('Array 类型缺少泛型参数，应写成 Array<T>（例如 Array<number>）', tok);
         const lt = this.peek();
@@ -530,14 +570,14 @@ class Parser {
         if (!this.isAdjacentToPrevious()) {
           throw this.error('Array<T> 的 > 必须紧贴类型参数', this.peek());
         }
-        this.next();
-        t = { kind: 'array', elem };
+        const close = this.next();
+        t = { kind: 'array', elem, loc: { line: tok.line, col: tok.col, length: Math.max(1, close.col + 1 - tok.col) } };
       } else if (this.isPunct('<')) {
         throw this.error(`未知泛型类型：${tok.value}`, tok);
       } else if (PRIMITIVES.has(tok.value)) {
-        t = { kind: 'prim', name: tok.value as PrimitiveName };
+        t = { kind: 'prim', name: tok.value as PrimitiveName, loc: atomLoc };
       } else {
-        t = { kind: 'alias', name: tok.value };
+        t = { kind: 'alias', name: tok.value, loc: atomLoc };
       }
     }
     while (this.isPunct('[')) {
@@ -549,8 +589,19 @@ class Parser {
         if (!this.isAdjacentToPrevious()) {
           throw this.error('类型后缀 [] 的 ] 必须紧贴 [', this.peek());
         }
-        this.next();
-        t = { kind: 'array', elem: t };
+        const closeSuffix = this.next();
+        t = {
+          kind: 'array',
+          elem: t,
+          loc: {
+            line: startTok.line,
+            col: startTok.col,
+            length:
+              closeSuffix.line === startTok.line
+                ? Math.max(1, closeSuffix.col + 1 - startTok.col)
+                : Math.max(1, this.tokenLength(startTok)),
+          },
+        };
       } else {
         const ntok = this.peek();
         if (!this.isAdjacentToPrevious()) {
@@ -563,8 +614,20 @@ class Parser {
         if (!this.isPunct(']') || !this.isAdjacentToPrevious()) {
           throw this.error('类型后缀 [N] 的 ] 必须紧贴长度数字', this.peek());
         }
-        this.next();
-        t = { kind: 'array', elem: t, length: ntok.num as number };
+        const closeLen = this.next();
+        t = {
+          kind: 'array',
+          elem: t,
+          length: ntok.num as number,
+          loc: {
+            line: startTok.line,
+            col: startTok.col,
+            length:
+              closeLen.line === startTok.line
+                ? Math.max(1, closeLen.col + 1 - startTok.col)
+                : Math.max(1, this.tokenLength(startTok)),
+          },
+        };
       }
     }
     return t;
@@ -583,10 +646,15 @@ class Parser {
         expr.kind !== 'fn' &&
         expr.kind !== 'typedecl'
       ) {
-        const br = this.next();
+        this.next();
         const index = this.parseExpr();
-        this.expectPunct(']');
-        expr = { kind: 'index', target: expr, index, line: br.line, col: br.col };
+        const close = this.expectPunct(']');
+        expr = {
+          kind: 'index',
+          target: expr,
+          index,
+          ...this.nodeSpan({ line: expr.line, col: expr.col, length: expr.length }, close),
+        };
         continue;
       }
       if (this.isPunct('.')) {
@@ -600,14 +668,19 @@ class Parser {
         expr = {
           kind: 'index',
           target: expr,
-          index: { kind: 'str', value: keyTok.value, line: keyTok.line, col: keyTok.col },
-          line: dot.line,
-          col: dot.col,
+          index: {
+            kind: 'str',
+            value: keyTok.value,
+            line: keyTok.line,
+            col: keyTok.col,
+            length: this.tokenLength(keyTok),
+          },
+          ...this.nodeSpan({ line: expr.line, col: expr.col, length: expr.length }, keyTok),
         };
         continue;
       }
       if (this.isPunct('(') && this.isAdjacentToPrevious()) {
-        const paren = this.next();
+        this.next();
         const args: Expr[] = [];
         while (!this.isEof() && !this.isPunct(')')) {
           if (this.isPunct(',')) {
@@ -616,8 +689,13 @@ class Parser {
           }
           args.push(this.parseExpr());
         }
-        this.expectPunct(')');
-        expr = { kind: 'call', callee: expr, args, line: paren.line, col: paren.col };
+        const close = this.expectPunct(')');
+        expr = {
+          kind: 'call',
+          callee: expr,
+          args,
+          ...this.nodeSpan({ line: expr.line, col: expr.col, length: expr.length }, close),
+        };
         continue;
       }
       break;
@@ -629,16 +707,29 @@ class Parser {
     const tok = this.peek();
     if (tok.type === 'number') {
       this.next();
-      return { kind: 'num', raw: tok.raw ?? tok.value, value: tok.num ?? Number(tok.value), line: tok.line, col: tok.col };
+      return {
+        kind: 'num',
+        raw: tok.raw ?? tok.value,
+        value: tok.num ?? Number(tok.value),
+        line: tok.line,
+        col: tok.col,
+        length: this.tokenLength(tok),
+      };
     }
     if (tok.type === 'string') {
       this.next();
-      return { kind: 'str', value: tok.value, line: tok.line, col: tok.col };
+      return { kind: 'str', value: tok.value, line: tok.line, col: tok.col, length: this.tokenLength(tok) };
     }
     if (tok.type === 'ident') {
       if (tok.value === 'true' || tok.value === 'false') {
         this.next();
-        return { kind: 'bool', value: tok.value === 'true', line: tok.line, col: tok.col };
+        return {
+          kind: 'bool',
+          value: tok.value === 'true',
+          line: tok.line,
+          col: tok.col,
+          length: this.tokenLength(tok),
+        };
       }
       if (tok.value === 'fn' && this.isPunct('(', 1) && this.areNextAdjacent(0)) {
         // `fn(` 既可能是函数字面量，也可能是对名为 fn 的变量/参数的调用。
@@ -652,7 +743,7 @@ class Parser {
       }
       if (tok.value === 'type' && this.isPunct('<', 1) && this.areNextAdjacent(0)) return this.parseTypeDeclExpr();
       this.next();
-      return { kind: 'ident', name: tok.value, line: tok.line, col: tok.col };
+      return { kind: 'ident', name: tok.value, line: tok.line, col: tok.col, length: this.tokenLength(tok) };
     }
     if (tok.type === 'punct') {
       if (tok.value === '$') {
@@ -669,11 +760,23 @@ class Parser {
             throw this.error(`true/false 是布尔关键字，不能作为变量名`, nameTok);
           }
           this.next();
-          return { kind: 'var', name: nameTok.value, line: tok.line, col: tok.col };
+          return {
+            kind: 'var',
+            name: nameTok.value,
+            line: tok.line,
+            col: tok.col,
+            length: Math.max(1, nameTok.col + this.tokenLength(nameTok) - tok.col),
+          };
         }
         if (nameTok.type === 'punct' && (nameTok.value === '@' || nameTok.value === '?')) {
           this.next();
-          return { kind: 'var', name: nameTok.value, line: tok.line, col: tok.col };
+          return {
+            kind: 'var',
+            name: nameTok.value,
+            line: tok.line,
+            col: tok.col,
+            length: Math.max(1, nameTok.col + this.tokenLength(nameTok) - tok.col),
+          };
         }
         throw this.error('$ 后面需要紧贴变量名、@ 或 ?', tok);
       }
@@ -687,12 +790,12 @@ class Parser {
           }
           elements.push(this.parseExpr());
         }
-        this.expectPunct(']');
-        return { kind: 'array', elements, line: tok.line, col: tok.col };
+        const close = this.expectPunct(']');
+        return { kind: 'array', elements, ...this.nodeSpan(tok, close) };
       }
       if (tok.value === '{') {
         this.next();
-        const entries: { key: string; value: Expr; line: number; col: number }[] = [];
+        const entries: { key: string; value: Expr; line: number; length?: number; col: number }[] = [];
         while (!this.isEof() && !this.isPunct('}')) {
           if (this.isPunct(',') || this.isPunct(';')) {
             this.next();
@@ -721,10 +824,16 @@ class Parser {
             throw this.error('对象字段的 = 两侧必须紧贴（应写成 key=value）', eq);
           }
           const value = this.parseExpr();
-          entries.push({ key, value, line: keyTok.line, col: keyTok.col });
+          entries.push({
+            key,
+            value,
+            line: keyTok.line,
+            col: keyTok.col,
+            length: this.tokenLength(keyTok),
+          });
         }
-        this.expectPunct('}');
-        return { kind: 'object', entries, line: tok.line, col: tok.col };
+        const close = this.expectPunct('}');
+        return { kind: 'object', entries, ...this.nodeSpan(tok, close) };
       }
       if (tok.value === '(') {
         this.next();
@@ -734,11 +843,11 @@ class Parser {
       }
       if (tok.value === '-') {
         this.next();
-        return { kind: 'null', line: tok.line, col: tok.col };
+        return { kind: 'null', line: tok.line, col: tok.col, length: 1 };
       }
       if (tok.value === '|') {
         this.next();
-        return { kind: 'word', name: '|', line: tok.line, col: tok.col };
+        return { kind: 'word', name: '|', line: tok.line, col: tok.col, length: 1 };
       }
     }
     throw this.error(
@@ -765,6 +874,7 @@ class Parser {
           unnamed: true,
           line: dots.line,
           col: dots.col,
+          length: this.tokenLength(dots),
         });
         continue;
       }
@@ -782,6 +892,7 @@ class Parser {
             unnamed: true,
             line: typeTok.line,
             col: typeTok.col,
+            length: this.tokenLength(typeTok),
           });
           continue;
         }
@@ -817,13 +928,14 @@ class Parser {
         defaultExpr,
         line: nameTok.line,
         col: nameTok.col,
+        length: this.tokenLength(nameTok),
       });
     }
     this.expectPunct('{');
     const body = this.parseBlockStmts();
     this.expectPunct('}');
-    this.expectPunct(')');
-    return { kind: 'fn', params, body, line: start.line, col: start.col };
+    const close = this.expectPunct(')');
+    return { kind: 'fn', params, body, ...this.nodeSpan(start, close) };
   }
 
   parseTypeDeclExpr(): Expr {
@@ -853,8 +965,8 @@ class Parser {
     if (!this.isPunct(')') || !this.isAdjacentToPrevious()) {
       throw this.error('type 声明的 ) 必须紧贴类型名', this.peek());
     }
-    this.next();
-    return { kind: 'typedecl', typeExpr, name: nameTok.value, line: start.line, col: start.col };
+    const endTok = this.next();
+    return { kind: 'typedecl', typeExpr, name: nameTok.value, ...this.nodeSpan(start, endTok) };
   }
 }
 
@@ -865,6 +977,8 @@ class Parser {
 interface Binding {
   value: Value;
   type: TypeNode;
+  /** 显式类型标注（参数、:Type 声明、内置 $@/$?）为 true；无类型自动推导绑定为 false，可重新推导。 */
+  typed: boolean;
 }
 
 class Scope {
@@ -882,19 +996,21 @@ class Scope {
     }
     return undefined;
   }
-  declare(name: string, value: Value, type: TypeNode): void {
-    this.vars.set(name, { value, type });
+  declare(name: string, value: Value, type: TypeNode, typed = false): void {
+    this.vars.set(name, { value, type, typed });
   }
   assign(name: string, value: Value, type: TypeNode): void {
     let s: Scope | null = this;
     while (s) {
-      if (s.vars.has(name)) {
-        s.vars.set(name, { value, type });
+      const binding = s.vars.get(name);
+      if (binding) {
+        binding.value = value;
+        if (!binding.typed) binding.type = type;
         return;
       }
       s = s.parent;
     }
-    this.declare(name, value, type);
+    this.declare(name, value, type, false);
   }
 }
 
@@ -1007,7 +1123,7 @@ export class Compiler {
   output: OutputItem[] = [];
   outputGroups: OutputItem[][] = [[]];
   currentGroupLine: number | null = null;
-  options: Required<Omit<CompileOptions, 'sourcePath'>> & { sourcePath?: string };
+  options: Required<Pick<CompileOptions, 'maxCallDepth' | 'maxLoopIterations' | 'maxMacroExpansions' | 'onPrint'>>;
   callDepth = 0;
   currentFile: string | null = null;
   moduleReturnValue: Value = NULL_VALUE;
@@ -1024,8 +1140,6 @@ export class Compiler {
       maxLoopIterations: options.maxLoopIterations ?? 1_000_000,
       maxMacroExpansions: options.maxMacroExpansions ?? 2000,
       onPrint: options.onPrint ?? (() => {}),
-      sourcePath: options.sourcePath,
-      disableWarnings: options.disableWarnings === true,
     };
     this.currentFile = options.sourcePath ? path.resolve(options.sourcePath) : null;
     this.moduleCache = moduleState?.cache ?? new Map();
@@ -1038,11 +1152,23 @@ export class Compiler {
     const includeDiagnostics: IncludeDiagnostic[] = [];
     const expanded = expandIncludes(source, this.currentFile, includeDiagnostics);
     for (const d of includeDiagnostics) {
-      this.diagnostics.push({ line: d.line, col: d.col, severity: 'error', message: d.message });
+      this.diagnostics.push({
+        line: d.line,
+        col: d.col,
+        length: d.length ?? 1,
+        severity: 'error',
+        message: d.message,
+      });
     }
     const lexed = lex(expanded);
     for (const d of lexed.diagnostics) {
-      this.diagnostics.push({ line: d.line, col: d.col, severity: 'error', message: d.message });
+      this.diagnostics.push({
+        line: d.line,
+        col: d.col,
+        length: d.length ?? 1,
+        severity: 'error',
+        message: d.message,
+      });
     }
     const parser = new Parser(lexed.tokens, lexed.macros, this.diagnostics, this.options.maxMacroExpansions);
     const program = parser.parseProgram();
@@ -1059,8 +1185,14 @@ export class Compiler {
           this.moduleReturnValue = this.collapseValues(e.values);
           break;
         }
-        const err = this.toCompileError(e, stmt.line, stmt.col);
-        this.addDiagnostic(err.message, err.line ?? stmt.line, err.col ?? stmt.col);
+        const err = this.toCompileError(e, stmt.line, stmt.col, stmt.length ?? 1);
+        this.addDiagnostic(
+          err.message,
+          err.line ?? stmt.line,
+          err.col ?? stmt.col,
+          'error',
+          err.length ?? stmt.length ?? 1,
+        );
       }
       const currentGroup = this.outputGroups[this.outputGroups.length - 1];
       if (currentGroup.length > groupBefore) {
@@ -1082,35 +1214,42 @@ export class Compiler {
     };
   }
 
-  addDiagnostic(message: string, line: number, col: number, severity: 'error' | 'warning' = 'error'): void {
-    this.diagnostics.push({ line, col, severity, message });
+  addDiagnostic(
+    message: string,
+    line: number,
+    col: number,
+    severity: 'error' | 'warning' = 'error',
+    length = 1,
+  ): void {
+    this.diagnostics.push({ line, col, length: Math.max(1, length), severity, message });
   }
 
-  addWarning(message: string, line: number, col: number): void {
+  addWarning(message: string, line: number, col: number, length = 1): void {
     if (this.disableWarnings) return;
-    this.addDiagnostic(message, line, col, 'warning');
+    this.addDiagnostic(message, line, col, 'warning', length);
   }
 
-  toCompileError(e: unknown, line: number, col: number): CompileError {
+  toCompileError(e: unknown, line: number, col: number, length = 1): CompileError {
     if (e instanceof CompileError) {
       if (e.line === undefined) e.line = line;
       if (e.col === undefined) e.col = col;
+      if (e.length === undefined) e.length = length;
       return e;
     }
-    return new CompileError(e instanceof Error ? e.message : String(e), line, col);
+    return new CompileError(e instanceof Error ? e.message : String(e), line, col, length);
   }
 
-  fail(message: string, node?: { line?: number; col?: number }): never {
-    throw new CompileError(message, node?.line, node?.col);
+  fail(message: string, node?: SourceLoc): never {
+    throw new CompileError(message, node?.line, node?.col, Math.max(1, node?.length ?? 1));
   }
 
   /* ---------------- 类型工具 ---------------- */
 
   resolveType(t: TypeNode, seen: Set<string> = new Set()): TypeNode {
     if (t.kind === 'alias') {
-      if (seen.has(t.name)) this.fail(`类型别名成环：${t.name}`);
+      if (seen.has(t.name)) this.fail(`类型别名成环：${t.name}`, t.loc);
       const target = this.aliases.get(t.name);
-      if (!target) this.fail(`未定义的类型：${t.name}`);
+      if (!target) this.fail(`未定义的类型：${t.name}`, t.loc);
       seen.add(t.name);
       return this.resolveType(target, seen);
     }
@@ -1245,6 +1384,7 @@ export class Compiler {
             `变量 ${stmt.name} 已定义；顶层裸写 ${stmt.name} 会作为 XCL 文字输出，引用变量请写 $${stmt.name}（是否漏写了 $？若本意就是输出文字可忽略）`,
             stmt.line,
             stmt.col,
+            stmt.length ?? stmt.name.length,
           );
         }
         this.pushOutput({ kind: 'word', text: stmt.name });
@@ -1322,31 +1462,38 @@ export class Compiler {
       // 提前验证类型别名存在
       const resolved = this.resolveType(typeAnn);
       let value: Value = NULL_VALUE;
+      const valueNode = stmt.expr ?? stmt;
       if (stmt.expr) {
         value = this.evalExpr(stmt.expr, scope, typeAnn);
-        value = this.coerceLiteral(value, typeAnn, stmt);
-        this.checkValue(value, typeAnn, stmt, `变量 ${stmt.name}`);
+        value = this.coerceLiteral(value, typeAnn, stmt.expr);
+        this.checkValue(value, typeAnn, valueNode, `变量 ${stmt.name}`);
       } else if (!(resolved.kind === 'prim' && (resolved.name === 'any' || resolved.name === 'null'))) {
-        this.checkValue(value, typeAnn, stmt, `变量 ${stmt.name}`);
+        this.checkValue(value, typeAnn, valueNode, `变量 ${stmt.name}`);
       }
-      scope.declare(stmt.name, value, typeAnn);
+      scope.declare(stmt.name, value, typeAnn, true);
       return;
     }
     if (stmt.op === ':=') {
       const value = this.evalExpr(stmt.expr!, scope, undefined);
-      scope.declare(stmt.name, value, this.valueType(value));
+      scope.declare(stmt.name, value, this.valueType(value), false);
       return;
     }
-    // '=' 更新最近作用域里的同名变量；不存在则在当前作用域声明
+    // '=' 更新最近作用域里的同名变量；不存在则在当前作用域声明。
+    // 带类型标注的绑定保持固定类型；无类型绑定按当前值自动推导并允许后续重新推导。
     const existing = scope.lookup(stmt.name);
     if (existing) {
-      let value = this.evalExpr(stmt.expr!, scope, existing.type);
-      value = this.coerceLiteral(value, existing.type, stmt);
-      this.checkValue(value, existing.type, stmt, `变量 ${stmt.name}`);
-      scope.assign(stmt.name, value, existing.type);
+      if (existing.typed) {
+        let value = this.evalExpr(stmt.expr!, scope, existing.type);
+        value = this.coerceLiteral(value, existing.type, stmt.expr);
+        this.checkValue(value, existing.type, stmt.expr, `变量 ${stmt.name}`);
+        scope.assign(stmt.name, value, existing.type);
+      } else {
+        const value = this.evalExpr(stmt.expr!, scope, undefined);
+        scope.assign(stmt.name, value, this.valueType(value));
+      }
     } else {
       const value = this.evalExpr(stmt.expr!, scope, undefined);
-      scope.declare(stmt.name, value, this.valueType(value));
+      scope.declare(stmt.name, value, this.valueType(value), false);
     }
   }
 
@@ -1356,13 +1503,18 @@ export class Compiler {
       // 这里的 ident 等价于对变量的赋值
       const existing = scope.lookup(target.name);
       if (existing) {
-        let value = this.evalExpr(stmt.expr, scope, existing.type);
-        value = this.coerceLiteral(value, existing.type, stmt);
-        this.checkValue(value, existing.type, stmt, `变量 ${target.name}`);
-        scope.assign(target.name, value, existing.type);
+        if (existing.typed) {
+          let value = this.evalExpr(stmt.expr, scope, existing.type);
+          value = this.coerceLiteral(value, existing.type, stmt.expr);
+          this.checkValue(value, existing.type, stmt.expr, `变量 ${target.name}`);
+          scope.assign(target.name, value, existing.type);
+        } else {
+          const value = this.evalExpr(stmt.expr, scope, undefined);
+          scope.assign(target.name, value, this.valueType(value));
+        }
       } else {
         const value = this.evalExpr(stmt.expr, scope, undefined);
-        scope.declare(target.name, value, this.valueType(value));
+        scope.declare(target.name, value, this.valueType(value), false);
       }
       return;
     }
@@ -1386,8 +1538,8 @@ export class Compiler {
       this.fail('数组下标必须是数字', target.index);
     }
     let value = this.evalExpr(stmt.expr, scope, container.elemType);
-    value = this.coerceLiteral(value, container.elemType, stmt);
-    this.checkValue(value, container.elemType, stmt, '数组元素');
+    value = this.coerceLiteral(value, container.elemType, stmt.expr);
+    this.checkValue(value, container.elemType, stmt.expr, '数组元素');
     if (idx < 0) this.fail('数组下标不能为负数', target.index);
     if (idx > container.items.length) {
       this.fail(`数组下标越界：${idx} > 长度 ${container.items.length}`, target.index);
@@ -1612,7 +1764,7 @@ export class Compiler {
       const binding = scope.lookup(name);
       if (binding) {
         if (binding.value.kind !== 'fn') {
-          this.fail(`类型 ${this.displayType(this.valueType(binding.value))} 不可调用`, call);
+          this.fail(`类型 ${this.displayType(this.valueType(binding.value))} 不可调用`, call.callee);
         }
         return this.callUserFunctionWithHints(binding.value, call, scope);
       }
@@ -1620,11 +1772,11 @@ export class Compiler {
         return this.evalBuiltinRaw(name, call, scope, expected);
       }
       // 特殊：fn(...) 已由 parser 作为 callee 节点处理，不会走到这里
-      this.fail(`未定义的函数：${name}`, call);
+      this.fail(`未定义的函数：${name}`, call.callee);
     }
     const calleeValue = this.evalExpr(call.callee, scope, undefined);
     if (calleeValue.kind !== 'fn') {
-      this.fail(`类型 ${this.displayType(this.valueType(calleeValue))} 不可调用`, call);
+      this.fail(`类型 ${this.displayType(this.valueType(calleeValue))} 不可调用`, call.callee);
     }
     return this.callUserFunctionWithHints(calleeValue, call, scope);
   }
@@ -1668,7 +1820,7 @@ export class Compiler {
     return this.callFunction(fn, values, call);
   }
 
-  callFunction(fn: Extract<Value, { kind: 'fn' }>, argValues: Value[], callSite?: { line?: number; col?: number }): Value[] {
+  callFunction(fn: Extract<Value, { kind: 'fn' }>, argValues: Value[], callSite?: SourceLoc): Value[] {
     this.callDepth++;
     if (this.callDepth > this.options.maxCallDepth) {
       this.callDepth--;
@@ -1699,7 +1851,7 @@ export class Compiler {
         } else {
           this.fail(`函数调用缺少参数 ${p.name}`, callSite);
         }
-        frame.declare(p.name, val, p.type);
+        frame.declare(p.name, val, p.type, true);
       }
 
       const restValues: Value[] = [];
@@ -1716,17 +1868,27 @@ export class Compiler {
           elemType: variadicParam.type,
         };
         if (!variadicParam.unnamed && variadicParam.name !== '...') {
-          frame.declare(variadicParam.name, restArray, {
-            kind: 'array',
-            elem: variadicParam.type,
-          });
+          frame.declare(
+            variadicParam.name,
+            restArray,
+            {
+              kind: 'array',
+              elem: variadicParam.type,
+            },
+            true,
+          );
         }
-        frame.declare('?', restArray, { kind: 'array', elem: variadicParam.type });
+        frame.declare('?', restArray, { kind: 'array', elem: variadicParam.type }, true);
       } else {
-        frame.declare('?', { kind: 'array', items: [], elemType: { kind: 'prim', name: 'any' } }, {
-          kind: 'array',
-          elem: { kind: 'prim', name: 'any' },
-        });
+        frame.declare(
+          '?',
+          { kind: 'array', items: [], elemType: { kind: 'prim', name: 'any' } },
+          {
+            kind: 'array',
+            elem: { kind: 'prim', name: 'any' },
+          },
+          true,
+        );
       }
 
       const allArgs: Value = {
@@ -1734,7 +1896,7 @@ export class Compiler {
         items: argValues.slice(),
         elemType: { kind: 'prim', name: 'any' },
       };
-      frame.declare('@', allArgs, { kind: 'array', elem: { kind: 'prim', name: 'any' } });
+      frame.declare('@', allArgs, { kind: 'array', elem: { kind: 'prim', name: 'any' } }, true);
 
       try {
         const body = fn.body;
@@ -1756,7 +1918,7 @@ export class Compiler {
     }
   }
 
-  callThunk(fn: Value, args: Value[], callSite?: { line?: number; col?: number }): Value[] {
+  callThunk(fn: Value, args: Value[], callSite?: SourceLoc): Value[] {
     if (fn.kind !== 'fn') {
       this.fail(`需要函数值，得到类型 ${this.displayType(this.valueType(fn))}`, callSite);
     }
@@ -1812,7 +1974,7 @@ export class Compiler {
     if (name === 'error') {
       argcError(1, 1);
       const v = ev(0);
-      throw new CompileError(this.formatValue(v), line, col);
+      throw new CompileError(this.formatValue(v), line, col, call.length);
     }
 
     if (name === 'print') {
@@ -2370,7 +2532,7 @@ export class Compiler {
         }
         for (const d of result.diagnostics) {
           if (d.severity === 'warning') {
-            this.addWarning(`模块 ${spec} 第 ${d.line} 行：${d.message}`, call.line, call.col);
+            this.addWarning(`模块 ${spec} 第 ${d.line} 行：${d.message}`, call.line, call.col, call.length);
           }
         }
         for (const text of sub.prints) {
