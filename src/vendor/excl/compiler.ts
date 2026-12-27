@@ -977,8 +977,8 @@ class Parser {
 interface Binding {
   value: Value;
   type: TypeNode;
-  /** 显式类型标注（参数、:Type 声明、内置 $@/$?）为 true；无类型自动推导绑定为 false，可重新推导。 */
-  typed: boolean;
+  /** true 表示类型由首次无类型赋值自动推导而来；类型仍固定，改绑其他类型需用 := 遮蔽。 */
+  inferred: boolean;
 }
 
 class Scope {
@@ -996,16 +996,16 @@ class Scope {
     }
     return undefined;
   }
-  declare(name: string, value: Value, type: TypeNode, typed = false): void {
-    this.vars.set(name, { value, type, typed });
+  declare(name: string, value: Value, type: TypeNode, inferred = false): void {
+    this.vars.set(name, { value, type, inferred });
   }
   assign(name: string, value: Value, type: TypeNode): void {
     let s: Scope | null = this;
     while (s) {
       const binding = s.vars.get(name);
       if (binding) {
+        // '=' 只更新值，不改绑定类型；要改类型必须在当前作用域用 := 遮蔽。
         binding.value = value;
-        if (!binding.typed) binding.type = type;
         return;
       }
       s = s.parent;
@@ -1335,14 +1335,21 @@ export class Compiler {
     }
   }
 
-  checkValue(v: Value, expected: TypeNode | undefined, node?: { line?: number; col?: number }, context = ''): Value {
+  checkValue(
+    v: Value,
+    expected: TypeNode | undefined,
+    node?: SourceLoc,
+    context = '',
+    hint = '',
+  ): Value {
     if (!expected || v.kind === 'multi') {
       if (!expected) return v;
       // multi 作为整体检查时按数组处理
     }
     const tv = this.valueType(v);
     if (!this.isAssignable(tv, expected)) {
-      const suffix = context ? `（${context}）` : '';
+      const parts = [context, hint].filter(Boolean);
+      const suffix = parts.length > 0 ? `（${parts.join('；')}）` : '';
       this.fail(
         `不能将类型 ${this.displayType(tv)} 赋值给 ${this.displayType(expected)}${suffix}`,
         node,
@@ -1456,6 +1463,26 @@ export class Compiler {
     }
   }
 
+  assignExisting(name: string, expr: Expr, existing: Binding, scope: Scope): void {
+    const inferredHint = existing.inferred
+      ? `变量 ${name} 的类型已由首次赋值推导为 ${this.displayType(existing.type)}；如需改绑为其他类型，请使用遮蔽赋值 ${name}:=...`
+      : '';
+    const existingResolved = this.resolveType(existing.type);
+    const simple =
+      expr.kind === 'var' ||
+      expr.kind === 'ident' ||
+      expr.kind === 'num' ||
+      expr.kind === 'str' ||
+      expr.kind === 'bool' ||
+      expr.kind === 'null' ||
+      expr.kind === 'word' ||
+      (expr.kind === 'array' && existingResolved.kind !== 'array');
+    let value = this.evalExpr(expr, scope, simple ? undefined : existing.type);
+    value = this.coerceLiteral(value, existing.type, expr);
+    this.checkValue(value, existing.type, expr, `变量 ${name}`, inferredHint);
+    scope.assign(name, value, existing.type);
+  }
+
   executeAssign(stmt: Extract<Stmt, { kind: 'assign' }>, scope: Scope): void {
     if (stmt.op === 'decl') {
       const typeAnn = stmt.typeAnn!;
@@ -1470,30 +1497,23 @@ export class Compiler {
       } else if (!(resolved.kind === 'prim' && (resolved.name === 'any' || resolved.name === 'null'))) {
         this.checkValue(value, typeAnn, valueNode, `变量 ${stmt.name}`);
       }
-      scope.declare(stmt.name, value, typeAnn, true);
+      scope.declare(stmt.name, value, typeAnn, false);
       return;
     }
     if (stmt.op === ':=') {
+      // := 在当前作用域声明新绑定（可遮蔽外层同名变量），并从右侧值重新推导类型。
       const value = this.evalExpr(stmt.expr!, scope, undefined);
-      scope.declare(stmt.name, value, this.valueType(value), false);
+      scope.declare(stmt.name, value, this.valueType(value), true);
       return;
     }
     // '=' 更新最近作用域里的同名变量；不存在则在当前作用域声明。
-    // 带类型标注的绑定保持固定类型；无类型绑定按当前值自动推导并允许后续重新推导。
+    // 已有绑定的类型保持不变（包括无类型首次赋值推导出的类型）；改类型请用 := 遮蔽。
     const existing = scope.lookup(stmt.name);
     if (existing) {
-      if (existing.typed) {
-        let value = this.evalExpr(stmt.expr!, scope, existing.type);
-        value = this.coerceLiteral(value, existing.type, stmt.expr);
-        this.checkValue(value, existing.type, stmt.expr, `变量 ${stmt.name}`);
-        scope.assign(stmt.name, value, existing.type);
-      } else {
-        const value = this.evalExpr(stmt.expr!, scope, undefined);
-        scope.assign(stmt.name, value, this.valueType(value));
-      }
+      this.assignExisting(stmt.name, stmt.expr!, existing, scope);
     } else {
       const value = this.evalExpr(stmt.expr!, scope, undefined);
-      scope.declare(stmt.name, value, this.valueType(value), false);
+      scope.declare(stmt.name, value, this.valueType(value), true);
     }
   }
 
@@ -1503,18 +1523,10 @@ export class Compiler {
       // 这里的 ident 等价于对变量的赋值
       const existing = scope.lookup(target.name);
       if (existing) {
-        if (existing.typed) {
-          let value = this.evalExpr(stmt.expr, scope, existing.type);
-          value = this.coerceLiteral(value, existing.type, stmt.expr);
-          this.checkValue(value, existing.type, stmt.expr, `变量 ${target.name}`);
-          scope.assign(target.name, value, existing.type);
-        } else {
-          const value = this.evalExpr(stmt.expr, scope, undefined);
-          scope.assign(target.name, value, this.valueType(value));
-        }
+        this.assignExisting(target.name, stmt.expr, existing, scope);
       } else {
         const value = this.evalExpr(stmt.expr, scope, undefined);
-        scope.declare(target.name, value, this.valueType(value), false);
+        scope.declare(target.name, value, this.valueType(value), true);
       }
       return;
     }
@@ -1851,7 +1863,7 @@ export class Compiler {
         } else {
           this.fail(`函数调用缺少参数 ${p.name}`, callSite);
         }
-        frame.declare(p.name, val, p.type, true);
+        frame.declare(p.name, val, p.type, false);
       }
 
       const restValues: Value[] = [];
@@ -1875,10 +1887,10 @@ export class Compiler {
               kind: 'array',
               elem: variadicParam.type,
             },
-            true,
+            false,
           );
         }
-        frame.declare('?', restArray, { kind: 'array', elem: variadicParam.type }, true);
+        frame.declare('?', restArray, { kind: 'array', elem: variadicParam.type }, false);
       } else {
         frame.declare(
           '?',
@@ -1887,7 +1899,7 @@ export class Compiler {
             kind: 'array',
             elem: { kind: 'prim', name: 'any' },
           },
-          true,
+          false,
         );
       }
 
@@ -1896,7 +1908,7 @@ export class Compiler {
         items: argValues.slice(),
         elemType: { kind: 'prim', name: 'any' },
       };
-      frame.declare('@', allArgs, { kind: 'array', elem: { kind: 'prim', name: 'any' } }, true);
+      frame.declare('@', allArgs, { kind: 'array', elem: { kind: 'prim', name: 'any' } }, false);
 
       try {
         const body = fn.body;
