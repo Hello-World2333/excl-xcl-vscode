@@ -25,4 +25,7 @@ test('manifest registers editor title buttons and shortcuts for all three tools'
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.lockedFile'], undefined);
   assert.equal(pkg.version, '0.1.15');
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.showNotes'].type, 'boolean');
+  const webviewSource = fs.readFileSync(path.join(root, 'src/webview/webview.ts'), 'utf8');
+  assert.match(webviewSource, /<button[^>]*id="preview-notes"/);
+  assert.ok(!webviewSource.includes('id="preview-notes" />'));
 });

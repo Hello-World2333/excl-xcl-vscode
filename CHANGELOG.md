@@ -4,7 +4,7 @@
 
 - 修复 IDE 诊断与实时预览同步：编译器新增 `CompileOptions.readFile` 覆盖读取，LSP/预览优先使用编辑器内未保存内容；编辑被 `#include` / `require()` 的文件、磁盘文件变化或新建/删除时自动重新校验依赖它的已打开文档并刷新预览（接入 LSP 文件监听 `synchronize.fileEvents`）。
 - 修复搜索插入后未关闭面板：XWiki 自造字搜索与换算器 Enter 插入后自动关闭 webview。
-- 预览支持“备注”：工具栏新增“备注”复选框并持久化到 VS Code 设置 `exclXcl.preview.showNotes`（默认关闭）；开启后按当前 XCL 字形批量请求 XWiki `/glyph-notes`，在字形下方按 XWiki 的备注框尺寸与换行规则绘制备注，请求失败以预览 warning 提示且不阻断预览。
+- 预览支持“备注”：工具栏新增与“固定”同款的“备注”切换按钮（VS Code 工具按钮样式，`aria-pressed` 表示开启状态）并持久化到 VS Code 设置 `exclXcl.preview.showNotes`（默认关闭）；开启后按当前 XCL 字形批量请求 XWiki `/glyph-notes`，在字形下方按 XWiki 的备注框尺寸与换行规则绘制备注，请求失败以预览 warning 提示且不阻断预览。
 - `require()` 模块返回类型自动推导：LSP 读取目标模块顶层 `return(...)`（支持多行对象/数组/嵌套表达式），展开为 `{answer:number greet:function}` 等具体对象类型，不再固定为 `any`；悬停、补全、文档符号同步显示。
 - `#include "..."` 与 `require("...")` 字符串内自动补全相对路径下的 `.excl` 文件与目录（递归扫描当前文件目录，跳过隐藏项与 `node_modules`），触发字符增加 `"` 与 `/`。
 - 补全当前文件符号时合并递归 `#include` 文件顶层变量、函数、类型别名与宏，文档详情标注来源；本地符号优先去重。

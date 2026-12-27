@@ -592,9 +592,7 @@ function renderPreview(): void {
       </div>
       <div class="preview-tools">
         <button type="button" id="preview-pin" title="固定当前预览文件" aria-pressed="false">固定</button>
-        <label class="preview-notes-toggle" title="在预览中显示 XWiki 字形备注（连接 XWiki 获取）">
-          <input type="checkbox" id="preview-notes" /> 备注
-        </label>
+        <button type="button" id="preview-notes" title="在预览中显示 XWiki 字形备注（连接 XWiki 获取）" aria-pressed="false">备注</button>
         <button type="button" id="preview-zoom-out" title="缩小">−</button>
         <span class="zoom-label" id="preview-zoom-label">100%</span>
         <button type="button" id="preview-zoom-in" title="放大">＋</button>
@@ -632,7 +630,7 @@ function renderPreview(): void {
   const printsPre = document.getElementById('preview-prints') as HTMLElement;
   const zoomLabel = document.getElementById('preview-zoom-label') as HTMLElement;
   const pinButton = document.getElementById('preview-pin') as HTMLButtonElement;
-  const notesToggle = document.getElementById('preview-notes') as HTMLInputElement;
+  const notesToggle = document.getElementById('preview-notes') as HTMLButtonElement;
   let zoom = 1;
   let lastFileKey: string | null = null;
 
@@ -665,7 +663,11 @@ function renderPreview(): void {
     pinButton.setAttribute('aria-pressed', payload.pinned ? 'true' : 'false');
     pinButton.textContent = payload.pinned ? '已固定' : '固定';
     pinButton.title = payload.pinned ? '取消固定，恢复跟随当前编辑器' : '固定当前预览文件，切换编辑器不改变预览目标';
-    notesToggle.checked = payload.notesEnabled === true;
+    const notesEnabled = payload.notesEnabled === true;
+    notesToggle.setAttribute('aria-pressed', notesEnabled ? 'true' : 'false');
+    notesToggle.title = notesEnabled
+      ? '关闭 XWiki 字形备注'
+      : '在预览中显示 XWiki 字形备注（连接 XWiki 获取）';
     fileEl.textContent = fileName ? `${fileName}${langLabel ? ` · ${langLabel}` : ''}${pinLabel}` : '等待打开 .excl 或 .xcl 文件…';
 
     const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics : [];
@@ -751,8 +753,10 @@ function renderPreview(): void {
     const pinned = pinButton.getAttribute('aria-pressed') === 'true';
     vscode.postMessage({ type: 'preview.pin', pinned: !pinned });
   });
-  notesToggle.addEventListener('change', () => {
-    vscode.postMessage({ type: 'preview.toggleNotes', enabled: notesToggle.checked });
+  notesToggle.addEventListener('click', () => {
+    const enabled = notesToggle.getAttribute('aria-pressed') !== 'true';
+    notesToggle.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+    vscode.postMessage({ type: 'preview.toggleNotes', enabled });
   });
 
   window.addEventListener('message', (event) => {

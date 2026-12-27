@@ -39,7 +39,7 @@ npm run vsix
 
 - `exclXcl.diagnostics.enable`（默认 `true`）：启用/关闭实时诊断。
 - `exclXcl.diagnostics.disableWarnings`（默认 `false`）：禁用 EXCL warning。
-- `exclXcl.preview.showNotes`（默认 `false`）：在实时预览中启用 XWiki 字形备注；预览工具栏“备注”复选框会同步修改此设置。
+- `exclXcl.preview.showNotes`（默认 `false`）：在实时预览中启用 XWiki 字形备注；预览工具栏“备注”切换按钮会同步修改此设置。
 - `exclXcl.xwikiApiBaseUrl`：XWiki 公开 API 基地址，默认生产地址。
 
 ## 目录

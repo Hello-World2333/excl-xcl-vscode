@@ -237,18 +237,6 @@ select {
   pointer-events: none;
   transition: opacity 0.15s ease, filter 0.15s ease;
 }
-.preview-notes-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 4px;
-  font-size: 12px;
-  color: var(--muted);
-  cursor: pointer;
-  user-select: none;
-  white-space: nowrap;
-}
-.preview-notes-toggle input { margin: 0; }
 .preview-canvas svg {
   display: block;
   max-width: none;
