@@ -204,6 +204,7 @@ class Parser {
   diagnostics: Diagnostic[];
   maxMacroExpansions: number;
   macroExpansions = 0;
+  arrayDepth = 0;
   file: string | null;
 
   constructor(
@@ -342,7 +343,7 @@ class Parser {
     return true;
   }
 
-  tryExpandTopMacro(): boolean {
+  findMacroAtCurrent(): MacroDef | undefined {
     const tok = this.peek();
     // 多个宏名可能互为前缀（例如 :、::、:::），取最长匹配。
     let matched: MacroDef | undefined;
@@ -351,7 +352,7 @@ class Parser {
         matched = def;
       }
     }
-    if (!matched) return false;
+    if (!matched) return undefined;
     // 赋值/声明位置不展开单记号标识符宏，例如宏名恰好是变量名时仍可 `name=...`。
     if (
       matched.keyTokens.length === 1 &&
@@ -359,8 +360,13 @@ class Parser {
       this.areNextAdjacent(0) &&
       (this.isPunct('=', 1) || this.isPunct(':=', 1) || this.isPunct(':', 1))
     ) {
-      return false;
+      return undefined;
     }
+    return matched;
+  }
+
+  expandMatchedMacro(matched: MacroDef): boolean {
+    const tok = this.peek();
     this.macroExpansions++;
     if (this.macroExpansions > this.maxMacroExpansions) {
       const keyLength = matched.keyTokens.reduce((sum, t) => sum + this.tokenLength(t), 0);
@@ -379,6 +385,41 @@ class Parser {
     });
     this.tokens.splice(this.i, matched.keyTokens.length, ...replacement);
     return true;
+  }
+
+  tryExpandTopMacro(): boolean {
+    const matched = this.findMacroAtCurrent();
+    if (!matched) return false;
+    return this.expandMatchedMacro(matched);
+  }
+
+  /**
+   * 表达式/数组字面量主位置也支持宏展开；数组字面量内部允许宏覆盖 `-`，
+   * 数组之外仍把 `-` 保留为 null 字面量（避免破坏 `x=-` 与 `#define - line()` 的共存）。
+   */
+  tryExpandExpressionMacro(): boolean {
+    const matched = this.findMacroAtCurrent();
+    if (!matched) return false;
+    const tok = this.peek();
+    if (matched.keyTokens.length === 1) {
+      if (tok.type === 'punct' && (tok.value === '$' || tok.value === '(' || tok.value === '[' || tok.value === '{')) {
+        return false;
+      }
+      if (tok.type === 'punct' && tok.value === '-' && this.arrayDepth === 0) {
+        return false;
+      }
+      if (tok.type === 'ident' && (tok.value === 'true' || tok.value === 'false')) {
+        return false;
+      }
+      if (
+        tok.type === 'ident' &&
+        ((tok.value === 'fn' && this.areNextAdjacent(0) && (this.isPunct('(', 1) || this.isPunct('<', 1))) ||
+          (tok.value === 'type' && this.areNextAdjacent(0) && this.isPunct('<', 1)))
+      ) {
+        return false;
+      }
+    }
+    return this.expandMatchedMacro(matched);
   }
 
   parseProgram(): Stmt[] {
@@ -888,6 +929,9 @@ class Parser {
   }
 
   parsePrimary(): Expr {
+    while (this.tryExpandExpressionMacro()) {
+      /* keep expanding */
+    }
     const tok = this.peek();
     if (tok.type === 'number') {
       this.next();
@@ -966,15 +1010,20 @@ class Parser {
       }
       if (tok.value === '[') {
         const openArray = this.next();
-        const elements: Expr[] = [];
-        while (!this.isEof() && !this.isPunct(']') && !this.isPunct(')') && !this.isPunct('}')) {
-          if (this.isPunct(',')) {
-            throw this.error('数组元素之间用空白分隔，EXCL 不使用逗号', this.peek());
+        this.arrayDepth += 1;
+        try {
+          const elements: Expr[] = [];
+          while (!this.isEof() && !this.isPunct(']') && !this.isPunct(')') && !this.isPunct('}')) {
+            if (this.isPunct(',')) {
+              throw this.error('数组元素之间用空白分隔，EXCL 不使用逗号', this.peek());
+            }
+            elements.push(this.parseExpr());
           }
-          elements.push(this.parseExpr());
+          const close = this.expectClose(openArray, ']');
+          return { kind: 'array', elements, ...this.nodeSpan(tok, close) };
+        } finally {
+          this.arrayDepth -= 1;
         }
-        const close = this.expectClose(openArray, ']');
-        return { kind: 'array', elements, ...this.nodeSpan(tok, close) };
       }
       if (tok.value === '{') {
         const openObject = this.next();
