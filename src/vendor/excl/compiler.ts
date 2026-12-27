@@ -1738,7 +1738,10 @@ export class Compiler {
   }
 
   staticBindingFromRuntime(binding: Binding): StaticBinding {
-    const type = binding.narrowed ?? binding.type;
+    const type =
+      binding.value.kind === 'object'
+        ? this.valueType(binding.value)
+        : binding.narrowed ?? binding.type;
     if (binding.value.kind === 'fn') {
       return {
         type,
@@ -2140,10 +2143,66 @@ export class Compiler {
         this.staticError(`不能对类型 ${this.displayType(containerType)} 使用下标赋值`, target, file);
       }
     }
+    let fieldKey: string | undefined;
+    if (indexInfo.literalWord !== undefined) fieldKey = indexInfo.literalWord;
+    else if (indexInfo.literalStr !== undefined) fieldKey = indexInfo.literalStr;
+    const canUpdateObjectField =
+      fieldKey !== undefined && containerType && containerType.kind === 'object';
+    const updateObjectField = (fieldType: TypeNode): void => {
+      if (!canUpdateObjectField || fieldKey === undefined) return;
+      this.staticUpdateObjectFieldType(target.target, fieldKey, fieldType, env);
+    };
+    // 函数字段赋值先登记 function 类型，允许函数体内递归调用该字段。
+    if (canUpdateObjectField && stmt.expr.kind === 'fn') {
+      updateObjectField(this.staticPrimType('function'));
+    }
     const rhsInfo = this.staticInferExpr(stmt.expr, env, expectedElem, file);
     if (expectedElem) {
       this.staticCheckCompatible(rhsInfo, stmt.expr, expectedElem, '数组元素', file);
     }
+    updateObjectField(rhsInfo.type);
+  }
+
+  /** 对象字段赋值后同步静态对象类型，供后续成员访问/函数字段调用推导使用。 */
+  staticUpdateObjectFieldType(
+    containerExpr: Expr,
+    fieldKey: string,
+    fieldType: TypeNode,
+    env: StaticEnv,
+  ): void {
+    const keys: string[] = [];
+    let cur: Expr = containerExpr;
+    while (cur.kind === 'index') {
+      let key: string | undefined;
+      if (cur.index.kind === 'str') key = cur.index.value;
+      else if (cur.index.kind === 'word') key = cur.index.name;
+      else if (cur.index.kind === 'ident') key = cur.index.name;
+      if (key === undefined) return;
+      keys.unshift(key);
+      cur = cur.target;
+    }
+    if (cur.kind !== 'var') return;
+    const found = this.staticLookup(env, cur.name);
+    if (!found) return;
+    const updated = this.staticWithObjectFieldType(found.binding.type, [...keys, fieldKey], fieldType);
+    if (updated) found.binding.type = updated;
+  }
+
+  staticWithObjectFieldType(type: TypeNode, keys: string[], fieldType: TypeNode): TypeNode | null {
+    if (keys.length === 0 || type.kind !== 'object') return null;
+    const [head, ...rest] = keys;
+    const fields = type.fields.map((field) => ({ ...field, type: field.type }));
+    const index = fields.findIndex((field) => field.name === head);
+    if (rest.length === 0) {
+      if (index >= 0) fields[index] = { ...fields[index], type: fieldType };
+      else fields.push({ name: head, type: fieldType });
+      return { ...type, fields };
+    }
+    if (index < 0) return null;
+    const child = this.staticWithObjectFieldType(fields[index].type, rest, fieldType);
+    if (!child) return null;
+    fields[index] = { ...fields[index], type: child };
+    return { ...type, fields };
   }
 
   staticCheckCompatible(
@@ -3085,6 +3144,23 @@ export class Compiler {
     }
   }
 
+  /** 运行时修改对象字段时同步对象类型节点，供引用它的变量绑定与静态闭包检查使用。 */
+  syncRuntimeObjectFieldType(target: Extract<Value, { kind: 'object' }>, key: string, value: Value): void {
+    const t = target.type;
+    if (!t || t.kind !== 'object') return;
+    const fieldType = this.valueType(value);
+    const existing = t.fields.find((field) => field.name === key);
+    if (existing) existing.type = fieldType;
+    else t.fields.push({ name: key, type: fieldType });
+  }
+
+  removeRuntimeObjectFieldType(target: Extract<Value, { kind: 'object' }>, key: string): void {
+    const t = target.type;
+    if (!t || t.kind !== 'object') return;
+    const index = t.fields.findIndex((field) => field.name === key);
+    if (index >= 0) t.fields.splice(index, 1);
+  }
+
   checkValue(
     v: Value,
     expected: TypeNode | undefined,
@@ -3310,6 +3386,7 @@ export class Compiler {
       const key = this.toObjectKey(keyVal, target.index);
       const value = this.evalExpr(stmt.expr, scope, undefined);
       container.entries.set(key, value);
+      this.syncRuntimeObjectFieldType(container, key, value);
       return;
     }
     if (container.kind !== 'array') {
@@ -4595,6 +4672,7 @@ export class Compiler {
         const key = this.toObjectKey(keyVal, args[1]);
         const value = ev(2);
         target.entries.set(key, value);
+        this.syncRuntimeObjectFieldType(target, key, value);
         return [target];
       }
       if (target.kind === 'array') {
@@ -4621,7 +4699,9 @@ export class Compiler {
       const keyVal = ev(1);
       if (target.kind === 'object') {
         const key = this.toObjectKey(keyVal, args[1]);
-        return [{ kind: 'bool', value: target.entries.delete(key) }];
+        const removed = target.entries.delete(key);
+        if (removed) this.removeRuntimeObjectFieldType(target, key);
+        return [{ kind: 'bool', value: removed }];
       }
       if (target.kind === 'array') {
         if (keyVal.kind === 'array') return [{ kind: 'bool', value: false }];
