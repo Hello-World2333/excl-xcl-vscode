@@ -1303,16 +1303,18 @@ function completeExcl(doc: TextDocument, position: Position): CompletionList {
     }
   }
 
-  // 只在有前缀时做轻量过滤，避免部分客户端大小写/模糊过滤差异
-  const lowerPrefix = prefix.toLowerCase();
-  const filtered = lowerPrefix
+  // 前缀过滤严格区分大小写：EXCL 变量/函数/类型/内建名都区分大小写，
+  // 不能把 WIDTH 这类不同大小写的候选带进用户输入 wid 的结果里。
+  const filtered = prefix
     ? items.filter(
         (item) =>
-          item.label.toLowerCase().includes(lowerPrefix) ||
-          String(item.filterText ?? '').toLowerCase().includes(lowerPrefix),
+          item.label.startsWith(prefix) ||
+          String(item.filterText ?? '').includes(prefix),
       )
     : items;
-  return { isIncomplete: false, items: filtered };
+  // 有前缀时标记 isIncomplete，让客户端继续按最新前缀向服务端取候选，
+  // 避免客户端缓存旧列表后用自身不区分大小写的模糊过滤重新放回错误大小写的变量。
+  return { isIncomplete: prefix.length > 0, items: filtered };
 }
 
 function hoverExcl(doc: TextDocument, position: Position): Hover | null {

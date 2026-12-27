@@ -1322,6 +1322,35 @@ function modifiersForXcl(fn: string): string[] {
   return [];
 }
 
+
+interface StaticFnMeta {
+  params: Param[];
+  typeParams?: string[];
+  body: Stmt[];
+}
+
+interface StaticBinding {
+  type: TypeNode;
+  fn?: StaticFnMeta;
+  builtin?: string;
+}
+
+interface StaticEnv {
+  vars: Map<string, StaticBinding>;
+  placeholders: Set<string>;
+  parent: StaticEnv | null;
+  closure: Scope | null;
+}
+
+interface StaticValue {
+  type: TypeNode;
+  fn?: StaticFnMeta;
+  builtin?: string;
+  literalWord?: string;
+  literalStr?: string;
+  literalNumRaw?: string;
+}
+
 const BUILTINS = new Set([
   'add',
   'sub',
@@ -1406,6 +1435,10 @@ export class Compiler {
   disableWarnings: boolean;
   /** 泛型函数调用期间的类型参数绑定栈；内层覆盖外层。 */
   typeParamStack: Map<string, TypeNode>[] = [];
+  /** 编译期静态检查：记录所有出现过的函数字面量，用于对未调用函数也报告内部错误。 */
+  private functionRecords: { expr: Extract<Expr, { kind: 'fn' }>; closure: Scope; sourcePath: string | null; typeBindings?: Map<string, TypeNode> }[] = [];
+  private staticCheckedFns = new WeakSet<object>();
+  private warnedBareIdents = new WeakSet<object>();
 
   constructor(
     options: CompileOptions = {},
@@ -1493,6 +1526,9 @@ export class Compiler {
         this.currentGroupLine = stmt.line;
       }
     }
+    if (!this.diagnostics.some((d) => d.severity === 'error')) {
+      this.checkUncalledFunctions();
+    }
     const diagnostics = this.diagnostics.slice().sort((a, b) => a.line - b.line || a.col - b.col);
     const failed = diagnostics.some((d) => d.severity === 'error');
     return {
@@ -1541,6 +1577,1146 @@ export class Compiler {
       Math.max(1, node?.length ?? 1),
       this.currentFile ?? undefined,
     );
+  }
+
+  /* ---------------- 未调用函数的静态检查 ---------------- */
+
+  staticAnyType(): TypeNode {
+    return { kind: 'prim', name: 'any' };
+  }
+
+  staticPrimType(name: PrimitiveName): TypeNode {
+    return { kind: 'prim', name };
+  }
+
+  staticMakeEnv(parent: StaticEnv | null, closure: Scope | null): StaticEnv {
+    return { vars: new Map(), placeholders: new Set(), parent, closure };
+  }
+
+  staticBindingFromRuntime(binding: Binding): StaticBinding {
+    const type = binding.narrowed ?? binding.type;
+    if (binding.value.kind === 'fn') {
+      return {
+        type,
+        fn: {
+          params: binding.value.params,
+          typeParams: binding.value.typeParams,
+          body: binding.value.body,
+        },
+      };
+    }
+    if (binding.value.kind === 'builtin') {
+      return { type, builtin: binding.value.name };
+    }
+    return { type };
+  }
+
+  staticLookup(env: StaticEnv, name: string): { binding: StaticBinding; env: StaticEnv } | null {
+    for (let cur: StaticEnv | null = env; cur; cur = cur.parent) {
+      const local = cur.vars.get(name);
+      if (local) return { binding: local, env: cur };
+      if (cur.closure) {
+        const runtimeBinding = cur.closure.lookup(name);
+        if (runtimeBinding) return { binding: this.staticBindingFromRuntime(runtimeBinding), env: cur };
+      }
+    }
+    return null;
+  }
+
+  staticError(message: string, node: SourceLoc, file: string | null): void {
+    const line = node.line ?? 1;
+    const col = node.col ?? 1;
+    const length = Math.max(1, node.length ?? 1);
+    const diagFile = file ?? undefined;
+    if (
+      this.diagnostics.some(
+        (d) =>
+          d.severity === 'error' &&
+          d.line === line &&
+          d.col === col &&
+          (d.file ?? undefined) === diagFile &&
+          d.message === message,
+      )
+    ) {
+      return;
+    }
+    this.addDiagnostic(message, line, col, 'error', length, diagFile);
+  }
+
+  staticWarn(message: string, node: SourceLoc, file: string | null): void {
+    if (this.disableWarnings) return;
+    const line = node.line ?? 1;
+    const col = node.col ?? 1;
+    const length = Math.max(1, node.length ?? 1);
+    const diagFile = file ?? undefined;
+    if (
+      this.diagnostics.some(
+        (d) =>
+          d.line === line &&
+          d.col === col &&
+          (d.file ?? undefined) === diagFile &&
+          d.message === message,
+      )
+    ) {
+      return;
+    }
+    this.addWarning(message, line, col, length, diagFile);
+  }
+
+  staticResolveTypeSafe(t: TypeNode, fallback: SourceLoc, file: string | null): TypeNode | null {
+    const prevFile = this.currentFile;
+    this.currentFile = file;
+    try {
+      return this.resolveType(t);
+    } catch (e) {
+      if (e instanceof CompileError) {
+        this.staticError(
+          e.message,
+          {
+            line: e.line ?? fallback.line,
+            col: e.col ?? fallback.col,
+            length: e.length ?? fallback.length ?? 1,
+          },
+          e.file ?? file,
+        );
+        return null;
+      }
+      throw e;
+    } finally {
+      this.currentFile = prevFile;
+    }
+  }
+
+  checkUncalledFunctions(): void {
+    if (this.diagnostics.some((d) => d.severity === 'error')) return;
+    const records = this.functionRecords.slice();
+    for (const rec of records) {
+      if (this.staticCheckedFns.has(rec.expr)) continue;
+      const prevFile = this.currentFile;
+      this.currentFile = rec.sourcePath;
+      try {
+        const env = this.staticMakeEnv(null, rec.closure);
+        this.staticCheckFunction(rec.expr, env, rec.sourcePath, rec.typeBindings, rec.expr);
+      } catch (e) {
+        if (e instanceof CompileError) {
+          this.staticError(
+            e.message,
+            {
+              line: e.line ?? rec.expr.line,
+              col: e.col ?? rec.expr.col,
+              length: e.length ?? rec.expr.length ?? 1,
+            },
+            e.file ?? rec.sourcePath,
+          );
+        } else {
+          throw e;
+        }
+      } finally {
+        this.currentFile = prevFile;
+      }
+    }
+  }
+
+  staticCheckFunction(
+    fnExpr: Extract<Expr, { kind: 'fn' }>,
+    outerEnv: StaticEnv,
+    file: string | null,
+    typeBindings: Map<string, TypeNode> | undefined,
+    key: object,
+  ): void {
+    if (this.staticCheckedFns.has(key)) return;
+    this.staticCheckedFns.add(key);
+    const prevFile = this.currentFile;
+    this.currentFile = file;
+    const pushed = new Map<string, TypeNode>();
+    if (typeBindings) {
+      for (const [name, type] of typeBindings) pushed.set(name, type);
+    }
+    for (const tp of fnExpr.typeParams ?? []) pushed.set(tp, this.staticAnyType());
+    this.typeParamStack.push(pushed);
+    try {
+      const env = this.staticMakeEnv(outerEnv, null);
+      let variadicElem: TypeNode | undefined;
+      for (const param of fnExpr.params) {
+        const pt = this.staticResolveTypeSafe(param.type, param, file);
+        const resolvedParamType = pt ?? this.staticAnyType();
+        if (param.variadic && !variadicElem) variadicElem = resolvedParamType;
+        if (param.defaultExpr) {
+          const defaultInfo = this.staticInferExpr(param.defaultExpr, env, pt ?? undefined, file);
+          if (pt) {
+            this.staticCheckCompatible(defaultInfo, param.defaultExpr, pt, `参数 ${param.name} 默认值`, file);
+          }
+        }
+        if (!param.unnamed && param.name !== '...') {
+          if (param.variadic) {
+            env.vars.set(param.name, { type: { kind: 'array', elem: resolvedParamType } });
+          } else {
+            env.vars.set(param.name, { type: resolvedParamType });
+          }
+        }
+      }
+      env.vars.set('@', {
+        type: { kind: 'array', elem: variadicElem ?? this.staticAnyType() },
+      });
+      env.vars.set('?', { type: { kind: 'array', elem: this.staticPrimType('bool') } });
+      this.staticCheckStmts(fnExpr.body, env, file);
+    } catch (e) {
+      if (e instanceof CompileError) {
+        this.staticError(
+          e.message,
+          {
+            line: e.line ?? fnExpr.line,
+            col: e.col ?? fnExpr.col,
+            length: e.length ?? fnExpr.length ?? 1,
+          },
+          e.file ?? file,
+        );
+      } else {
+        throw e;
+      }
+    } finally {
+      this.typeParamStack.pop();
+      this.currentFile = prevFile;
+    }
+  }
+
+  staticPredeclareStmts(stmts: Stmt[], env: StaticEnv): void {
+    const predeclareName = (
+      name: string,
+      op: '=' | ':=' | 'decl',
+      typeAnn: TypeNode | undefined,
+      expr: Expr | undefined,
+    ): void => {
+      if (op === '=') {
+        if (env.vars.has(name) || this.staticLookup(env, name)) return;
+      } else {
+        if (env.vars.has(name)) {
+          env.placeholders.add(name);
+          return;
+        }
+      }
+      let type: TypeNode = this.staticAnyType();
+      let fn: StaticFnMeta | undefined;
+      if (expr && expr.kind === 'fn') {
+        fn = { params: expr.params, typeParams: expr.typeParams, body: expr.body };
+        type = typeAnn ?? this.staticPrimType('function');
+      } else if (typeAnn) {
+        type = typeAnn;
+      }
+      env.vars.set(name, { type, fn });
+      env.placeholders.add(name);
+    };
+    for (const stmt of stmts) {
+      if (stmt.kind === 'assign') {
+        predeclareName(stmt.name, stmt.op, stmt.typeAnn, stmt.expr);
+      } else if (stmt.kind === 'assignTarget' && stmt.target.kind === 'ident') {
+        predeclareName(stmt.target.name, '=', undefined, stmt.expr);
+      }
+    }
+  }
+
+  staticCheckStmts(stmts: Stmt[], env: StaticEnv, file: string | null): void {
+    this.staticPredeclareStmts(stmts, env);
+    for (const stmt of stmts) {
+      try {
+        this.staticCheckStmt(stmt, env, file);
+      } catch (e) {
+        if (e instanceof CompileError) {
+          this.staticError(
+            e.message,
+            {
+              line: e.line ?? stmt.line,
+              col: e.col ?? stmt.col,
+              length: e.length ?? stmt.length ?? 1,
+            },
+            e.file ?? file,
+          );
+        } else {
+          throw e;
+        }
+      }
+    }
+  }
+
+  staticCheckStmt(stmt: Stmt, env: StaticEnv, file: string | null): void {
+    switch (stmt.kind) {
+      case 'assign':
+        this.staticCheckAssign(stmt, env, file);
+        return;
+      case 'assignTarget':
+        this.staticCheckAssignTarget(stmt, env, file);
+        return;
+      case 'expr': {
+        if (stmt.expr.kind === 'ident') {
+          const name = stmt.expr.name;
+          const found = this.staticLookup(env, name);
+          let builtinName: string | null = null;
+          if (found) {
+            if (found.binding.builtin) builtinName = found.binding.builtin;
+          } else if (BUILTINS.has(name)) {
+            builtinName = name;
+          }
+          if (builtinName) {
+            this.staticError(
+              `内置函数 ${builtinName} 不能裸写为语句；调用请写成 ${name}(...)，引用函数值请赋值或传参`,
+              stmt.expr,
+              file,
+            );
+          }
+        }
+        this.staticInferExpr(stmt.expr, env, undefined, file);
+        return;
+      }
+      case 'block': {
+        const child = this.staticMakeEnv(env, null);
+        this.staticCheckStmts(stmt.body, child, file);
+        return;
+      }
+      case 'topExpr':
+        this.staticError('模板输出语句只能出现在顶层', stmt, file);
+        this.staticInferExpr(stmt.expr, env, undefined, file);
+        return;
+      case 'word':
+      case 'blank':
+        this.staticError('模板输出语句只能出现在顶层', stmt, file);
+        return;
+    }
+  }
+
+  staticCheckValueAssign(name: string, expr: Expr, env: StaticEnv, file: string | null): void {
+    const found = this.staticLookup(env, name);
+    if (found) {
+      if (found.env.placeholders.has(name)) {
+        const info = this.staticInferExpr(expr, env, undefined, file);
+        found.env.vars.set(name, {
+          type: info.type,
+          fn: info.fn ?? found.binding.fn,
+          builtin: info.builtin ?? found.binding.builtin,
+        });
+        found.env.placeholders.delete(name);
+        return;
+      }
+      const info = this.staticInferExpr(expr, env, found.binding.type, file);
+      this.staticCheckCompatible(info, expr, found.binding.type, `变量 ${name}`, file);
+      return;
+    }
+    const info = this.staticInferExpr(expr, env, undefined, file);
+    env.vars.set(name, { type: info.type, fn: info.fn, builtin: info.builtin });
+    env.placeholders.delete(name);
+  }
+
+  staticCheckAssign(
+    stmt: Extract<Stmt, { kind: 'assign' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): void {
+    if (stmt.op === 'decl') {
+      const t = stmt.typeAnn ? this.staticResolveTypeSafe(stmt.typeAnn, stmt, file) : this.staticAnyType();
+      if (!t) {
+        if (stmt.expr) this.staticInferExpr(stmt.expr, env, undefined, file);
+        env.vars.set(stmt.name, { type: this.staticAnyType() });
+        env.placeholders.delete(stmt.name);
+        return;
+      }
+      if (stmt.expr) {
+        const info = this.staticInferExpr(stmt.expr, env, t, file);
+        this.staticCheckCompatible(info, stmt.expr, t, `变量 ${stmt.name}`, file);
+        env.vars.set(stmt.name, { type: t, fn: info.fn, builtin: info.builtin });
+      } else {
+        if (!(t.kind === 'prim' && (t.name === 'any' || t.name === 'null'))) {
+          if (!this.isAssignable(this.staticPrimType('null'), t)) {
+            this.staticError(
+              `不能将类型 null 赋值给 ${this.displayType(t)}（变量 ${stmt.name}）`,
+              stmt,
+              file,
+            );
+          }
+        }
+        env.vars.set(stmt.name, { type: t });
+      }
+      env.placeholders.delete(stmt.name);
+      return;
+    }
+    if (stmt.op === ':=') {
+      if (stmt.typeAnn) {
+        const t = this.staticResolveTypeSafe(stmt.typeAnn, stmt, file);
+        if (!t) {
+          if (stmt.expr) this.staticInferExpr(stmt.expr, env, undefined, file);
+          env.vars.set(stmt.name, { type: this.staticAnyType() });
+          env.placeholders.delete(stmt.name);
+          return;
+        }
+        const info = this.staticInferExpr(stmt.expr!, env, t, file);
+        this.staticCheckCompatible(info, stmt.expr!, t, `变量 ${stmt.name}`, file);
+        env.vars.set(stmt.name, { type: t, fn: info.fn, builtin: info.builtin });
+      } else {
+        const info = this.staticInferExpr(stmt.expr!, env, undefined, file);
+        env.vars.set(stmt.name, { type: info.type, fn: info.fn, builtin: info.builtin });
+      }
+      env.placeholders.delete(stmt.name);
+      return;
+    }
+    this.staticCheckValueAssign(stmt.name, stmt.expr!, env, file);
+  }
+
+  staticCheckAssignTarget(
+    stmt: Extract<Stmt, { kind: 'assignTarget' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): void {
+    const target = stmt.target;
+    if (target.kind === 'ident') {
+      this.staticCheckValueAssign(target.name, stmt.expr, env, file);
+      return;
+    }
+    if (target.kind !== 'index') {
+      this.staticError('赋值左侧必须是变量或下标', stmt, file);
+      this.staticInferExpr(stmt.expr, env, undefined, file);
+      return;
+    }
+    const targetInfo = this.staticInferExpr(target.target, env, undefined, file);
+    const indexInfo = this.staticInferExpr(target.index, env, undefined, file);
+    const containerType = this.tryResolve(targetInfo.type);
+    let expectedElem: TypeNode | undefined;
+    if (containerType) {
+      if (containerType.kind === 'array') {
+        expectedElem = containerType.elem;
+        const it = this.tryResolve(indexInfo.type);
+        if (
+          it &&
+          !(it.kind === 'prim' && (it.name === 'any' || it.name === 'number' || it.name === 'string' || it.name === 'word')) &&
+          it.kind !== 'union'
+        ) {
+          this.staticError(`下标类型错误：需要 number，得到类型 ${this.displayType(it)}`, target.index, file);
+        }
+      } else if (containerType.kind === 'object' || (containerType.kind === 'prim' && containerType.name === 'object')) {
+        // 与运行时一致：对象下标赋值不做字段类型检查。
+      } else if (!(containerType.kind === 'prim' && containerType.name === 'any') && containerType.kind !== 'union') {
+        this.staticError(`不能对类型 ${this.displayType(containerType)} 使用下标赋值`, target, file);
+      }
+    }
+    const rhsInfo = this.staticInferExpr(stmt.expr, env, expectedElem, file);
+    if (expectedElem) {
+      this.staticCheckCompatible(rhsInfo, stmt.expr, expectedElem, '数组元素', file);
+    }
+  }
+
+  staticCheckCompatible(
+    info: StaticValue,
+    expr: Expr,
+    expected: TypeNode,
+    context: string,
+    file: string | null,
+  ): void {
+    const exp = this.tryResolve(expected);
+    if (!exp) return;
+    if (exp.kind === 'prim' && (exp.name === 'any' || exp.name === 'void')) return;
+    const src = this.tryResolve(info.type);
+    if (!src) return;
+    if (src.kind === 'prim' && src.name === 'any') return;
+    if (src.kind === 'union') return;
+    if (!this.isAssignable(src, exp)) {
+      const suffix = context ? `（${context}）` : '';
+      this.staticError(
+        `不能将类型 ${this.displayType(src)} 赋值给 ${this.displayType(exp)}${suffix}`,
+        expr,
+        file,
+      );
+    }
+  }
+
+  staticInferExpr(
+    expr: Expr,
+    env: StaticEnv,
+    expected: TypeNode | undefined,
+    file: string | null,
+  ): StaticValue {
+    switch (expr.kind) {
+      case 'num': {
+        if (expected) {
+          const et = this.tryResolve(expected);
+          if (et && et.kind === 'prim' && et.name === 'word') {
+            const canon = expr.raw.replace(/^\+/, '').replace(/e-(\d+)$/i, 'en$1');
+            if (/^[0-6]$/.test(canon) || /^[0-6]e[n]?[0-9]+$/i.test(canon)) {
+              return { type: this.staticPrimType('word'), literalWord: canon };
+            }
+            this.staticError(`数字字面量 ${expr.raw} 不是有效的 XCL 词`, expr, file);
+            return { type: this.staticAnyType() };
+          }
+        }
+        return { type: this.staticPrimType('number'), literalNumRaw: expr.raw };
+      }
+      case 'str':
+        return { type: this.staticPrimType('string'), literalStr: expr.value };
+      case 'bool':
+        return { type: this.staticPrimType('bool') };
+      case 'null':
+        return { type: this.staticPrimType('null') };
+      case 'word':
+        return { type: this.staticPrimType('word'), literalWord: expr.name };
+      case 'ident': {
+        const found = this.staticLookup(env, expr.name);
+        if (found && !BUILTINS.has(expr.name)) {
+          this.staticWarn(
+            `裸写 ${expr.name} 会作为文字处理；已存在同名变量，引用变量请写 $${expr.name}（是否漏写了 $？若本意就是输出文字可忽略）`,
+            expr,
+            file,
+          );
+        }
+        if (BUILTINS.has(expr.name)) {
+          return { type: this.staticPrimType('function'), builtin: expr.name };
+        }
+        return { type: this.staticPrimType('word'), literalWord: expr.name };
+      }
+      case 'var': {
+        const found = this.staticLookup(env, expr.name);
+        if (!found) {
+          this.staticError(`未定义的变量：${expr.name}`, expr, file);
+          return { type: this.staticAnyType() };
+        }
+        const type = this.tryResolve(found.binding.type) ?? this.staticAnyType();
+        return { type, fn: found.binding.fn, builtin: found.binding.builtin };
+      }
+      case 'array': {
+        const exp = expected ? this.tryResolve(expected) : null;
+        const expArray = exp && exp.kind === 'array' ? exp : null;
+        const expElem = expArray?.elem;
+        const infos = expr.elements.map((el) => {
+          const info = this.staticInferExpr(el, env, expElem, file);
+          if (expElem) this.staticCheckCompatible(info, el, expElem, '数组元素', file);
+          return info;
+        });
+        if (expArray) {
+          if (expArray.length !== undefined && expr.elements.length !== expArray.length) {
+            this.staticError(`数组长度应为 ${expArray.length}，得到 ${expr.elements.length}`, expr, file);
+          }
+          return { type: expArray };
+        }
+        let elem: TypeNode = this.staticAnyType();
+        if (infos.length > 0) {
+          const first = infos[0].type;
+          if (infos.every((it) => this.isAssignable(it.type, first))) elem = first;
+        }
+        return { type: { kind: 'array', elem } };
+      }
+      case 'object': {
+        const expResolved = expected ? this.tryResolve(expected) : null;
+        let expObj: Extract<TypeNode, { kind: 'object' }> | undefined;
+        if (expResolved && expResolved.kind === 'object') {
+          expObj = expResolved;
+        } else if (expResolved && expResolved.kind === 'union') {
+          const members = expResolved.members.filter(
+            (m): m is Extract<TypeNode, { kind: 'object' }> => m.kind === 'object',
+          );
+          if (members.length === 1) expObj = members[0];
+        }
+        const fields: { name: string; type: TypeNode }[] = [];
+        const seen = new Set<string>();
+        for (const entry of expr.entries) {
+          seen.add(entry.key);
+          const fieldType = expObj?.fields.find((f) => f.name === entry.key)?.type;
+          const info = this.staticInferExpr(entry.value, env, fieldType, file);
+          if (fieldType) {
+            this.staticCheckCompatible(info, entry.value, fieldType, `对象字段 ${entry.key}`, file);
+          }
+          fields.push({ name: entry.key, type: fieldType ?? info.type });
+        }
+        if (expObj) {
+          for (const field of expObj.fields) {
+            if (!seen.has(field.name)) {
+              this.staticError(
+                `对象缺少字段 ${field.name}（需要类型 ${this.displayType(expObj)}）`,
+                expr,
+                file,
+              );
+            }
+          }
+          return { type: expObj };
+        }
+        return { type: { kind: 'object', fields } };
+      }
+      case 'index': {
+        const targetInfo = this.staticInferExpr(expr.target, env, undefined, file);
+        const indexInfo = this.staticInferExpr(expr.index, env, undefined, file);
+        const tt = this.tryResolve(targetInfo.type);
+        if (!tt) return { type: this.staticAnyType() };
+        if (tt.kind === 'prim' && tt.name === 'any') return { type: this.staticAnyType() };
+        if (tt.kind === 'union') return { type: this.staticAnyType() };
+        if (tt.kind === 'array' || (tt.kind === 'prim' && tt.name === 'string')) {
+          const it = this.tryResolve(indexInfo.type);
+          if (
+            it &&
+            !(it.kind === 'prim' && (it.name === 'any' || it.name === 'number' || it.name === 'string' || it.name === 'word')) &&
+            it.kind !== 'union'
+          ) {
+            this.staticError(`下标类型错误：需要 number，得到类型 ${this.displayType(it)}`, expr.index, file);
+          }
+          return tt.kind === 'array' ? { type: tt.elem } : { type: this.staticPrimType('string') };
+        }
+        if (tt.kind === 'object' || (tt.kind === 'prim' && tt.name === 'object')) {
+          if (tt.kind === 'object') {
+            const key = indexInfo.literalWord ?? indexInfo.literalStr;
+            if (key !== undefined) {
+              const field = tt.fields.find((f) => f.name === key);
+              return { type: field ? field.type : this.staticPrimType('null') };
+            }
+          }
+          return { type: this.staticAnyType() };
+        }
+        this.staticError(`类型 ${this.displayType(tt)} 不支持下标访问`, expr, file);
+        return { type: this.staticAnyType() };
+      }
+      case 'call':
+        return this.staticInferCall(expr, env, file);
+      case 'fn': {
+        const meta: StaticFnMeta = {
+          params: expr.params,
+          typeParams: expr.typeParams,
+          body: expr.body,
+        };
+        this.staticCheckFunction(expr, env, file, undefined, expr);
+        return { type: this.staticPrimType('function'), fn: meta };
+      }
+      case 'typedecl': {
+        this.staticResolveTypeSafe(expr.typeExpr, expr, file);
+        this.aliases.set(expr.name, expr.typeExpr);
+        return { type: this.staticAnyType() };
+      }
+    }
+  }
+
+  staticInferCall(
+    call: Extract<Expr, { kind: 'call' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): StaticValue {
+    let fnMeta: StaticFnMeta | undefined;
+    let builtinName: string | undefined;
+    if (call.callee.kind === 'ident') {
+      const name = call.callee.name;
+      const found = this.staticLookup(env, name);
+      if (found) {
+        const binding = found.binding;
+        if (binding.fn) {
+          fnMeta = binding.fn;
+        } else if (binding.builtin) {
+          builtinName = binding.builtin;
+        } else {
+          const t = this.tryResolve(binding.type) ?? this.staticAnyType();
+          const callable =
+            t.kind === 'union' ||
+            (t.kind === 'prim' && (t.name === 'any' || t.name === 'function'));
+          if (!callable) {
+            this.staticError(`类型 ${this.displayType(t)} 不可调用`, call.callee, file);
+            for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
+            return { type: this.staticAnyType() };
+          }
+        }
+      } else if (BUILTINS.has(name)) {
+        builtinName = name;
+      } else {
+        this.staticError(`未定义的函数：${name}`, call.callee, file);
+        for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
+        return { type: this.staticAnyType() };
+      }
+    } else {
+      const calleeInfo = this.staticInferExpr(call.callee, env, undefined, file);
+      if (calleeInfo.fn) {
+        fnMeta = calleeInfo.fn;
+      } else if (calleeInfo.builtin) {
+        builtinName = calleeInfo.builtin;
+      } else {
+        const t = this.tryResolve(calleeInfo.type) ?? this.staticAnyType();
+        const callable =
+          t.kind === 'union' ||
+          (t.kind === 'prim' && (t.name === 'any' || t.name === 'function'));
+        if (!callable) {
+          this.staticError(`类型 ${this.displayType(t)} 不可调用`, call.callee, file);
+          for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
+          return { type: this.staticAnyType() };
+        }
+      }
+    }
+    if (fnMeta) return this.staticCheckUserCall(fnMeta, call, env, file);
+    if (builtinName) return this.staticCheckBuiltinCall(builtinName, call, env, file);
+    for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
+    return { type: this.staticAnyType() };
+  }
+
+  staticCheckUserCall(
+    meta: StaticFnMeta,
+    call: Extract<Expr, { kind: 'call' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): StaticValue {
+    const typeParamNames = meta.typeParams ?? [];
+    if (call.typeArgs) {
+      if (typeParamNames.length === 0) {
+        this.staticError('该函数不是泛型函数，不能提供类型参数', call.callee, file);
+      } else if (call.typeArgs.length !== typeParamNames.length) {
+        this.staticError(
+          `泛型函数需要 ${typeParamNames.length} 个类型参数，得到 ${call.typeArgs.length} 个`,
+          call,
+          file,
+        );
+      }
+    }
+    const subst = new Map<string, TypeNode>();
+    if (call.typeArgs) {
+      for (let i = 0; i < typeParamNames.length; i++) {
+        const argType = call.typeArgs[i];
+        if (argType) {
+          const resolved = this.staticResolveTypeSafe(argType, call, file);
+          subst.set(typeParamNames[i], resolved ?? this.staticAnyType());
+        }
+      }
+    }
+    for (const tp of typeParamNames) {
+      if (!subst.has(tp)) subst.set(tp, this.staticAnyType());
+    }
+    this.typeParamStack.push(subst);
+    try {
+      const params = meta.params;
+      let variadicIndex = -1;
+      for (let i = 0; i < params.length; i++) {
+        if (params[i].variadic) {
+          variadicIndex = i;
+          break;
+        }
+      }
+      const fixedCount = variadicIndex >= 0 ? variadicIndex : params.length;
+      const hasCallArg = call.args.some((a) => a.kind === 'call');
+      if (!hasCallArg) {
+        if (call.args.length < fixedCount) {
+          for (let i = call.args.length; i < fixedCount; i++) {
+            if (!params[i].defaultExpr) {
+              this.staticError(
+                `函数调用缺少第 ${i + 1} 个参数 ${params[i].name}（需要 ${fixedCount} 个，得到 ${call.args.length} 个）`,
+                call,
+                file,
+              );
+              break;
+            }
+          }
+        }
+        if (variadicIndex < 0 && call.args.length > params.length) {
+          this.staticError(
+            `函数调用参数过多：需要 ${params.length} 个，得到 ${call.args.length} 个`,
+            call,
+            file,
+          );
+        }
+      }
+      const paramTypes = params.map((p) => this.staticResolveTypeSafe(p.type, p, file) ?? undefined);
+      for (let i = 0; i < call.args.length; i++) {
+        const slot = variadicIndex >= 0 && i >= variadicIndex ? variadicIndex : i;
+        const pt = slot < params.length ? paramTypes[slot] : undefined;
+        const arg = call.args[i];
+        const info = this.staticInferExpr(arg, env, pt, file);
+        if (pt && arg.kind !== 'call') {
+          this.staticCheckCompatible(info, arg, pt, `参数 ${params[slot]?.name ?? slot + 1}`, file);
+        }
+      }
+      return { type: this.staticAnyType() };
+    } finally {
+      this.typeParamStack.pop();
+    }
+  }
+
+  staticCheckBuiltinCall(
+    name: string,
+    call: Extract<Expr, { kind: 'call' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): StaticValue {
+    const args = call.args;
+    const argInfos = args.map((a) => this.staticInferExpr(a, env, undefined, file));
+    const deferred = new Set([
+      'if',
+      'while',
+      'try',
+      'return',
+      'pack',
+      'join',
+      'and',
+      'or',
+      'xor',
+      'xnor',
+      'nand',
+      'nor',
+    ]);
+    const hasCallArg = args.some((a) => a.kind === 'call');
+    const checkArgc = (min: number, max = min): void => {
+      if (!deferred.has(name) && hasCallArg) return;
+      const n = args.length;
+      if (n < min || n > max) {
+        const want = min === max ? String(min) : `${min}~${max}`;
+        this.staticError(`${name} 需要 ${want} 个参数，得到 ${n} 个`, call, file);
+      }
+    };
+    const knownType = (i: number): TypeNode | null => {
+      const info = argInfos[i];
+      if (!info) return null;
+      const t = this.tryResolve(info.type);
+      if (!t) return null;
+      if (t.kind === 'prim' && t.name === 'any') return null;
+      if (t.kind === 'union') return null;
+      return t;
+    };
+    const matches = (t: TypeNode, cat: string): boolean => {
+      if (cat === 'array') return t.kind === 'array';
+      if (cat === 'object') return t.kind === 'object' || (t.kind === 'prim' && t.name === 'object');
+      if (cat === 'function') return t.kind === 'prim' && t.name === 'function';
+      return t.kind === 'prim' && t.name === cat;
+    };
+    const requireNum = (i: number, what: string): void => {
+      const t = knownType(i);
+      if (!t) return;
+      if (t.kind === 'prim' && t.name === 'number') return;
+      this.staticError(
+        `${name} 需要 number（${what}），得到类型 ${this.displayType(t)}`,
+        args[i] ?? call,
+        file,
+      );
+    };
+    const requireStr = (i: number, what: string): void => {
+      const t = knownType(i);
+      if (!t) return;
+      if (t.kind === 'prim' && t.name === 'string') return;
+      this.staticError(
+        `${name} 需要 string（${what}），得到类型 ${this.displayType(t)}`,
+        args[i] ?? call,
+        file,
+      );
+    };
+    const requireOneOf = (i: number, allowed: string[], label: string): TypeNode | null => {
+      const t = knownType(i);
+      if (!t) return null;
+      if (allowed.some((c) => matches(t, c))) return t;
+      this.staticError(
+        `${name} 需要 ${label}，得到类型 ${this.displayType(t)}`,
+        args[i] ?? call,
+        file,
+      );
+      return null;
+    };
+
+    if (name === 'cast') {
+      checkArgc(1, 1);
+      const typeArgs = call.typeArgs;
+      if (!typeArgs || typeArgs.length !== 1) {
+        this.staticError('cast 需要 1 个类型参数，应写成 cast<T>(value)', call, file);
+        return { type: this.staticAnyType() };
+      }
+      const target = this.staticResolveTypeSafe(typeArgs[0], call, file);
+      return { type: target ?? this.staticAnyType() };
+    }
+    if (name === 'isAssignable') {
+      if (args.length !== 0) {
+        this.staticError(`isAssignable 不接受值参数，得到 ${args.length} 个`, call, file);
+      }
+      const typeArgs = call.typeArgs;
+      if (!typeArgs || typeArgs.length !== 2) {
+        this.staticError('isAssignable 需要 2 个类型参数，应写成 isAssignable<To From>()', call, file);
+        return { type: this.staticPrimType('bool') };
+      }
+      this.staticResolveTypeSafe(typeArgs[0], call, file);
+      this.staticResolveTypeSafe(typeArgs[1], call, file);
+      return { type: this.staticPrimType('bool') };
+    }
+    if (call.typeArgs) {
+      this.staticError(`内置函数 ${name} 不接受类型参数`, call.callee, file);
+    }
+
+    const boolType = this.staticPrimType('bool');
+    const numType = this.staticPrimType('number');
+    const strType = this.staticPrimType('string');
+    const wordType = this.staticPrimType('word');
+    const nullType = this.staticPrimType('null');
+    const anyType = this.staticAnyType();
+    const strArrayType: TypeNode = { kind: 'array', elem: strType };
+    const numArrayType: TypeNode = { kind: 'array', elem: numType };
+    const anyArrayType: TypeNode = { kind: 'array', elem: anyType };
+
+    if (name === 'return') {
+      checkArgc(0, 9999);
+      return { type: anyType };
+    }
+    if (name === 'error') {
+      checkArgc(1, 1);
+      return { type: anyType };
+    }
+    if (name === 'print') {
+      return { type: nullType };
+    }
+    if (name === 'add') {
+      checkArgc(2, 2);
+      const t0 = knownType(0);
+      const t1 = knownType(1);
+      if (t0 && t1) {
+        if (t0.kind === 'prim' && t0.name === 'number' && t1.kind === 'prim' && t1.name === 'number') {
+          return { type: numType };
+        }
+        if (t0.kind === 'prim' && t0.name === 'string' && t1.kind === 'prim' && t1.name === 'string') {
+          return { type: strType };
+        }
+        this.staticError(
+          `add 需要两个 number 或两个 string，得到 ${this.displayType(t0)} 和 ${this.displayType(t1)}`,
+          call,
+          file,
+        );
+        return { type: anyType };
+      }
+      return { type: anyType };
+    }
+    if (name === 'sub' || name === 'mul' || name === 'div' || name === 'mod') {
+      checkArgc(2, 2);
+      requireNum(0, '第 1 个参数');
+      requireNum(1, '第 2 个参数');
+      if (name === 'div' || name === 'mod') {
+        const denom = args[1];
+        if (denom && denom.kind === 'num' && denom.value === 0) {
+          this.staticError(`${name} 的除数不能为 0`, call, file);
+        }
+      }
+      return { type: numType };
+    }
+    if (name === 'abs' || name === 'floor' || name === 'ceil' || name === 'round') {
+      checkArgc(1, 1);
+      requireNum(0, '参数');
+      return { type: numType };
+    }
+    if (name === 'gt' || name === 'le' || name === 'ge' || name === 'lt') {
+      checkArgc(2, 2);
+      requireNum(0, '第 1 个参数');
+      requireNum(1, '第 2 个参数');
+      return { type: boolType };
+    }
+    if (name === 'ne' || name === 'eq') {
+      checkArgc(2, 2);
+      return { type: boolType };
+    }
+    if (name === 'not') {
+      checkArgc(1, 1);
+      return { type: boolType };
+    }
+    if (['and', 'or', 'xor', 'xnor', 'nand', 'nor'].includes(name)) {
+      checkArgc(1, 9999);
+      return { type: boolType };
+    }
+    if (name === 'toBool') {
+      checkArgc(1, 1);
+      return { type: boolType };
+    }
+    if (name === 'toWord') {
+      checkArgc(1, 1);
+      const t = knownType(0);
+      if (t) {
+        if (t.kind === 'prim' && t.name === 'word') return { type: wordType };
+        if (t.kind === 'prim' && t.name === 'string') {
+          const info = argInfos[0];
+          if (info.literalStr !== undefined && (info.literalStr.length === 0 || /\s/.test(info.literalStr))) {
+            this.staticError('word 不能把空字符串或包含空白的字符串转换为 XCL 词', args[0] ?? call, file);
+          }
+          return { type: wordType };
+        }
+        if (t.kind === 'prim' && t.name === 'number') {
+          const raw = argInfos[0].literalNumRaw;
+          if (raw !== undefined) {
+            const canon = raw.replace(/^\+/, '').replace(/e-(\d+)$/i, 'en$1');
+            if (/^[0-6]$/.test(canon) || /^[0-6]e[n]?[0-9]+$/i.test(canon)) {
+              return { type: wordType };
+            }
+            this.staticError(`数字字面量 ${raw} 不是有效的 XCL 词`, args[0] ?? call, file);
+            return { type: anyType };
+          }
+          return { type: wordType };
+        }
+        this.staticError(
+          `word 需要 word、number 或 string，得到类型 ${this.displayType(t)}`,
+          args[0] ?? call,
+          file,
+        );
+      }
+      return { type: wordType };
+    }
+    if (name === 'pack' || name === 'join') {
+      checkArgc(name === 'pack' ? 0 : 1, 9999);
+      return { type: anyArrayType };
+    }
+    if (name === 'slice') {
+      checkArgc(2, 3);
+      const target = requireOneOf(0, ['array', 'string'], '数组或字符串');
+      requireNum(1, '起点');
+      if (args.length >= 3) requireNum(2, '终点');
+      if (target) return { type: target };
+      return { type: anyType };
+    }
+    if (name === 'indexOf') {
+      checkArgc(2, 2);
+      const target = requireOneOf(0, ['array', 'string'], '数组或字符串');
+      if (target && target.kind === 'prim' && target.name === 'string') requireStr(1, '查找内容');
+      return { type: numType };
+    }
+    if (name === 'contains') {
+      checkArgc(2, 2);
+      const target = requireOneOf(0, ['array', 'string', 'object'], '数组、字符串或对象');
+      if (target && target.kind === 'prim' && target.name === 'string') requireStr(1, '查找内容');
+      return { type: boolType };
+    }
+    if (name === 'push') {
+      checkArgc(1, 9999);
+      const target = requireOneOf(0, ['array'], '数组');
+      if (target && target.kind === 'array') {
+        for (let i = 1; i < args.length; i++) {
+          if (args[i].kind !== 'call') {
+            this.staticCheckCompatible(argInfos[i], args[i], target.elem, '数组元素', file);
+          }
+        }
+        return { type: target };
+      }
+      return { type: anyType };
+    }
+    if (name === 'range') {
+      checkArgc(1, 3);
+      for (let i = 0; i < args.length; i++) {
+        const what = i === 0 ? '起点' : i === 1 ? '终点' : '步长';
+        requireNum(i, what);
+        const node = args[i];
+        if (node && node.kind === 'num' && !Number.isInteger(node.value)) {
+          this.staticError(`${name} 需要整数（${what}），得到 ${node.value}`, node, file);
+        }
+      }
+      return { type: numArrayType };
+    }
+    if (name === 'has') {
+      checkArgc(2, 2);
+      requireOneOf(0, ['array', 'object'], '对象或数组');
+      return { type: boolType };
+    }
+    if (name === 'get') {
+      checkArgc(2, 3);
+      requireOneOf(0, ['array', 'string', 'object'], '对象、数组或字符串');
+      return { type: anyType };
+    }
+    if (name === 'set') {
+      checkArgc(3, 3);
+      const target = requireOneOf(0, ['array', 'object'], '对象或数组');
+      if (target && target.kind === 'array' && args[2].kind !== 'call') {
+        this.staticCheckCompatible(argInfos[2], args[2], target.elem, '数组元素', file);
+      }
+      return { type: target ?? anyType };
+    }
+    if (name === 'del') {
+      checkArgc(2, 2);
+      requireOneOf(0, ['array', 'object'], '对象或数组');
+      return { type: boolType };
+    }
+    if (name === 'keys' || name === 'getKeys') {
+      checkArgc(1, 1);
+      const target = requireOneOf(0, ['array', 'object'], '对象或数组');
+      if (target && target.kind === 'array') return { type: numArrayType };
+      if (target && (target.kind === 'object' || (target.kind === 'prim' && target.name === 'object'))) {
+        return { type: strArrayType };
+      }
+      return { type: anyArrayType };
+    }
+    if (name === 'values') {
+      checkArgc(1, 1);
+      const target = requireOneOf(0, ['array', 'object'], '对象或数组');
+      if (target && target.kind === 'array') return { type: target };
+      return { type: anyArrayType };
+    }
+    if (name === 'merge') {
+      checkArgc(2, 9999);
+      for (let i = 0; i < args.length; i++) requireOneOf(i, ['object'], '对象');
+      return { type: anyType };
+    }
+    if (name === 'split') {
+      checkArgc(2, 2);
+      requireStr(0, '第 1 个参数');
+      requireStr(1, '分隔符');
+      return { type: strArrayType };
+    }
+    if (name === 'replace') {
+      checkArgc(3, 3);
+      requireStr(0, '第 1 个参数');
+      requireStr(1, '被替换内容');
+      requireStr(2, '替换内容');
+      return { type: strType };
+    }
+    if (name === 'upper' || name === 'lower' || name === 'trim') {
+      checkArgc(1, 1);
+      requireStr(0, '参数');
+      return { type: strType };
+    }
+    if (name === 'toString') {
+      checkArgc(1, 1);
+      return { type: strType };
+    }
+    if (name === 'unpack') {
+      checkArgc(1, 1);
+      requireOneOf(0, ['array'], '数组');
+      return { type: anyType };
+    }
+    if (name === 'getLength') {
+      checkArgc(1, 1);
+      requireOneOf(0, ['array', 'string', 'object'], '数组、字符串或对象');
+      return { type: numType };
+    }
+    if (name === 'typeof') {
+      checkArgc(1, 1);
+      return { type: strType };
+    }
+    if (name === 'require') {
+      checkArgc(1, 1);
+      requireStr(0, '路径');
+      return { type: anyType };
+    }
+    if (name === 'if') {
+      checkArgc(2, 3);
+      for (const i of [1, 2]) {
+        if (i >= args.length) continue;
+        const t = knownType(i);
+        if (t && !matches(t, 'function')) {
+          this.staticError(`需要函数值，得到类型 ${this.displayType(t)}`, args[i], file);
+        }
+      }
+      return { type: anyType };
+    }
+    if (name === 'while') {
+      checkArgc(2, 2);
+      for (const i of [0, 1]) {
+        const t = knownType(i);
+        if (t && !matches(t, 'function')) {
+          this.staticError(`while 的第 ${i + 1} 个参数需要函数`, call, file);
+        }
+      }
+      return { type: nullType };
+    }
+    if (name === 'try') {
+      checkArgc(2, 2);
+      return { type: anyType };
+    }
+    if (name === 'line') {
+      checkArgc(0, 0);
+      return { type: wordType };
+    }
+    if (name === 'exp') {
+      checkArgc(2, 2);
+      requireNum(1, '第 2 个参数');
+      return { type: wordType };
+    }
+    if (BIN_OPS.has(name)) {
+      checkArgc(2, 3);
+      return { type: wordType };
+    }
+    if (UN_OPS.has(name)) {
+      checkArgc(1, 1);
+      return { type: wordType };
+    }
+    this.staticError(`未实现的内置函数：${name}`, call, file);
+    return { type: anyType };
   }
 
   /* ---------------- 类型工具 ---------------- */
@@ -2052,11 +3228,18 @@ export class Compiler {
         value = { kind: 'word', name: expr.name };
         break;
       case 'ident': {
+        // 裸标识符在值位置始终是 XCL 词字面量（内建函数名除外）；读取变量必须写 $name。
         const binding = scope.lookup(expr.name);
-        if (binding) {
-          value = binding.value;
-          variableRef = { binding, name: expr.name, node: expr };
-        } else if (BUILTINS.has(expr.name)) {
+        if (binding && !BUILTINS.has(expr.name) && !this.warnedBareIdents.has(expr)) {
+          this.warnedBareIdents.add(expr);
+          this.addWarning(
+            `裸写 ${expr.name} 会作为文字处理；已存在同名变量，引用变量请写 $${expr.name}（是否漏写了 $？若本意就是输出文字可忽略）`,
+            expr.line,
+            expr.col,
+            expr.length ?? expr.name.length,
+          );
+        }
+        if (BUILTINS.has(expr.name)) {
           // 内建函数是一等函数值：既可以 return(...) 直接调用，也可以 r=return / r(x)。
           value = { kind: 'builtin', name: expr.name };
         } else {
@@ -2206,6 +3389,14 @@ export class Compiler {
           sourcePath: this.currentFile ?? undefined,
           typeBindings: this.captureTypeBindings(),
         };
+        if (!this.staticCheckedFns.has(expr)) {
+          this.functionRecords.push({
+            expr,
+            closure: scope,
+            sourcePath: this.currentFile ?? null,
+            typeBindings: this.captureTypeBindings(),
+          });
+        }
         break;
       case 'typedecl':
         this.aliases.set(expr.name, expr.typeExpr);
@@ -2587,7 +3778,7 @@ export class Compiler {
   }
 
   staticExprType(expr: Expr, scope: Scope, value: Value): TypeNode {
-    if (expr.kind === 'var' || expr.kind === 'ident') {
+    if (expr.kind === 'var') {
       const binding = scope.lookup(expr.name);
       if (binding) {
         const resolved = this.tryResolve(binding.narrowed ?? binding.type);
@@ -3671,7 +4862,6 @@ export class Compiler {
   detailedTypeof(expr: Expr, scope: Scope, v: Value): string | null {
     let binding: Binding | undefined;
     if (expr.kind === 'var') binding = scope.lookup(expr.name);
-    else if (expr.kind === 'ident') binding = scope.lookup(expr.name);
     if (binding) {
       const effective = binding.narrowed ?? binding.type;
       const resolved = this.tryResolve(effective);

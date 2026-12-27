@@ -508,3 +508,36 @@ test('EXCL LSP: workspace/willRenameFiles updates require and #include paths', a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('EXCL LSP: variable completion distinguishes identifier case', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-case-completion.excl').href;
+    const text = ['WIDTH:number=13', 'width:number=7', 'wi', '$WID', ''].join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+
+    const lowerCompletion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 2, character: 2 },
+    });
+    const lowerLabels = lowerCompletion.items.map((item) => item.label);
+    assert.ok(lowerLabels.includes('width'), JSON.stringify(lowerLabels));
+    assert.ok(!lowerLabels.includes('WIDTH'), JSON.stringify(lowerLabels));
+    assert.equal(lowerCompletion.isIncomplete, true);
+
+    const upperCompletion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 3, character: 4 },
+    });
+    const upperLabels = upperCompletion.items.map((item) => item.label);
+    assert.ok(upperLabels.includes('WIDTH'), JSON.stringify(upperLabels));
+    assert.ok(!upperLabels.includes('width'), JSON.stringify(upperLabels));
+    assert.equal(upperCompletion.isIncomplete, true);
+  } finally {
+    await client.close();
+  }
+});
