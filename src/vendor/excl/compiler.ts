@@ -2055,7 +2055,7 @@ export class Compiler {
       }
       case 'call': {
         const raw = this.evalCallRaw(expr, scope, expected);
-        value = this.collapseValues(raw);
+        value = this.singleResultValue(raw);
         break;
       }
       case 'fn':
@@ -2327,6 +2327,37 @@ export class Compiler {
     };
   }
 
+  flattenMultiValues(values: Value[]): Value[] {
+    const out: Value[] = [];
+    for (const value of values) {
+      if (value.kind === 'multi') out.push(...value.items);
+      else out.push(value);
+    }
+    return out;
+  }
+
+  /** 单值上下文：多返回值不自动打包成数组，只取第一个值；无返回值等价 null。 */
+  singleResultValue(values: Value[]): Value {
+    for (const value of values) {
+      if (value.kind === 'multi') {
+        if (value.items.length > 0) return value.items[0];
+        continue;
+      }
+      return value;
+    }
+    return NULL_VALUE;
+  }
+
+  /** 求值一个函数实参，保留直接调用函数的全部多返回值（用于调用实参展开）。 */
+  evalArgRawValues(expr: Expr, scope: Scope, expected?: TypeNode): Value[] {
+    if (expr.kind === 'call') {
+      return this.flattenMultiValues(this.evalCallRaw(expr, scope, expected));
+    }
+    const value = this.evalExpr(expr, scope, expected);
+    if (value.kind === 'multi') return value.items.slice();
+    return [value];
+  }
+
   collapseValues(values: Value[]): Value {
     if (values.length === 0) return NULL_VALUE;
     if (values.length === 1) return values[0];
@@ -2416,6 +2447,12 @@ export class Compiler {
     return this.valueType(value);
   }
 
+  paramTypeAtSlot(params: Param[], variadicIndex: number, slot: number): TypeNode | undefined {
+    if (variadicIndex >= 0 && slot >= variadicIndex) return params[variadicIndex].type;
+    if (slot >= 0 && slot < params.length) return params[slot].type;
+    return undefined;
+  }
+
   callUserFunctionWithHints(fn: Extract<Value, { kind: 'fn' }>, call: Extract<Expr, { kind: 'call' }>, scope: Scope): Value[] {
     const params = fn.params;
     const typeParams = fn.typeParams ?? [];
@@ -2443,20 +2480,6 @@ export class Compiler {
       }
     }
     const fixedCount = variadicIndex >= 0 ? variadicIndex : params.length;
-    if (call.args.length < fixedCount) {
-      // 允许缺少有默认值的参数
-      for (let i = call.args.length; i < fixedCount; i++) {
-        if (!params[i].defaultExpr) {
-          this.fail(
-            `函数调用缺少第 ${i + 1} 个参数 ${params[i].name}（需要 ${fixedCount} 个，得到 ${call.args.length} 个）`,
-            call,
-          );
-        }
-      }
-    }
-    if (variadicIndex < 0 && call.args.length > params.length) {
-      this.fail(`函数调用参数过多：需要 ${params.length} 个，得到 ${call.args.length} 个`, call);
-    }
     const values: Value[] = [];
     const argTypes: TypeNode[] = [];
     const genericSet = new Set(typeParams);
@@ -2469,26 +2492,66 @@ export class Compiler {
     if (explicitSubst) {
       for (const [name, type] of explicitSubst) evalSubst.set(name, type);
     }
+
+    // 先求值并展开每个实参：多返回值函数调用 / unpack(...) 会展开为多个实参传给 $@ / $?。
     for (let i = 0; i < call.args.length; i++) {
-      let paramType: TypeNode | undefined;
-      if (variadicIndex >= 0 && i >= variadicIndex) {
-        paramType = params[variadicIndex].type;
-      } else if (i < params.length) {
-        paramType = params[i].type;
+      const argNode = call.args[i];
+      const firstSlotType = this.paramTypeAtSlot(params, variadicIndex, values.length);
+      let firstParamType = firstSlotType;
+      if (firstParamType && evalSubst.size > 0) {
+        firstParamType = this.substituteTypeNode(firstParamType, evalSubst);
       }
-      if (paramType && evalSubst.size > 0) {
-        paramType = this.substituteTypeNode(paramType, evalSubst);
-      }
-      const needsInference =
-        !!paramType &&
+      const firstNeedsInference =
+        !!firstParamType &&
         !explicitSubst &&
         genericSet.size > 0 &&
-        this.typeContainsTypeParam(paramType, genericSet);
-      let v = this.evalExpr(call.args[i], scope, needsInference ? undefined : paramType);
-      if (!needsInference) v = this.coerceLiteral(v, paramType, call.args[i]);
-      values.push(v);
-      argTypes.push(this.staticExprType(call.args[i], scope, v));
+        this.typeContainsTypeParam(firstParamType, genericSet);
+      const rawValues =
+        argNode.kind === 'call'
+          ? this.flattenMultiValues(
+              this.evalCallRaw(argNode, scope, firstNeedsInference ? undefined : firstParamType),
+            )
+          : (() => {
+              const v = this.evalExpr(argNode, scope, firstNeedsInference ? undefined : firstParamType);
+              return v.kind === 'multi' ? v.items.slice() : [v];
+            })();
+
+      for (const rawValue of rawValues) {
+        let v = rawValue;
+        const slotType = this.paramTypeAtSlot(params, variadicIndex, values.length);
+        let paramType = slotType;
+        if (paramType && evalSubst.size > 0) {
+          paramType = this.substituteTypeNode(paramType, evalSubst);
+        }
+        const slotNeedsInference =
+          !!paramType &&
+          !explicitSubst &&
+          genericSet.size > 0 &&
+          this.typeContainsTypeParam(paramType, genericSet);
+        if (!slotNeedsInference) v = this.coerceLiteral(v, paramType, argNode);
+        values.push(v);
+        argTypes.push(
+          slotNeedsInference ? this.valueType(v) : this.staticExprType(argNode, scope, v),
+        );
+      }
     }
+
+    const actualCount = values.length;
+    if (actualCount < fixedCount) {
+      // 允许缺少有默认值的参数
+      for (let i = actualCount; i < fixedCount; i++) {
+        if (!params[i].defaultExpr) {
+          this.fail(
+            `函数调用缺少第 ${i + 1} 个参数 ${params[i].name}（需要 ${fixedCount} 个，得到 ${actualCount} 个）`,
+            call,
+          );
+        }
+      }
+    }
+    if (variadicIndex < 0 && actualCount > params.length) {
+      this.fail(`函数调用参数过多：需要 ${params.length} 个，得到 ${actualCount} 个`, call);
+    }
+
     if (!explicitSubst && typeParams.length > 0) {
       const inferred = new Map<string, TypeNode>();
       const typeSet = new Set(typeParams);
@@ -2643,6 +2706,9 @@ export class Compiler {
         if (body.length > 0 && body[body.length - 1].kind === 'expr') {
           if (body.length > 1) this.executeStmts(body.slice(0, -1), frame);
           const last = body[body.length - 1] as Extract<Stmt, { kind: 'expr' }>;
+          if (last.expr.kind === 'call') {
+            return this.flattenMultiValues(this.evalCallRaw(last.expr, frame, undefined));
+          }
           const v = this.evalExpr(last.expr, frame, undefined);
           return [v];
         }
@@ -2675,14 +2741,30 @@ export class Compiler {
     const args = call.args;
     const line = call.line;
     const col = call.col;
+    // 惰性 thunk / 需要收集全部多返回值的函数保留原 AST 参数，其余内建函数统一展开多返回值实参。
+    const deferArgs =
+      name === 'if' || name === 'while' || name === 'try' || name === 'return' ||
+      name === 'pack' || name === 'join' ||
+      name === 'and' || name === 'or' || name === 'xor' || name === 'xnor' ||
+      name === 'nand' || name === 'nor';
+    let evalArgs: Value[] | null = null;
+    if (!deferArgs) {
+      evalArgs = [];
+      for (const a of args) {
+        evalArgs.push(...this.evalArgRawValues(a, scope, undefined));
+      }
+    }
+    const argCount = evalArgs ? evalArgs.length : args.length;
     const argcError = (min: number, max = min) => {
-      if (args.length < min || args.length > max) {
+      if (argCount < min || argCount > max) {
         const want = min === max ? String(min) : `${min}~${max}`;
-        this.fail(`${name} 需要 ${want} 个参数，得到 ${args.length} 个`, call);
+        this.fail(`${name} 需要 ${want} 个参数，得到 ${argCount} 个`, call);
       }
     };
-    const ev = (i: number, exp?: TypeNode): Value => this.evalExpr(args[i], scope, exp);
-    const evAll = (exp?: TypeNode): Value[] => args.map((a) => this.evalExpr(a, scope, exp));
+    const ev = (i: number, exp?: TypeNode): Value =>
+      evalArgs ? evalArgs[i] : this.evalExpr(args[i], scope, exp);
+    const evAll = (exp?: TypeNode): Value[] =>
+      evalArgs ? evalArgs.slice() : args.map((a) => this.evalExpr(a, scope, exp));
     const numValue = (n: number): Value => ({ kind: 'num', value: n, raw: String(n), literal: false });
     const needNum = (v: Value, what: string, node?: { line?: number; col?: number }): number => {
       if (v.kind !== 'num') {
@@ -2705,9 +2787,7 @@ export class Compiler {
     if (name === 'return') {
       const values: Value[] = [];
       for (const a of args) {
-        const v = this.evalExpr(a, scope, undefined);
-        if (v.kind === 'multi') values.push(...v.items);
-        else values.push(v);
+        values.push(...this.evalArgRawValues(a, scope, undefined));
       }
       throw new ReturnSignal(values);
     }
@@ -2837,24 +2917,27 @@ export class Compiler {
       let elemType: TypeNode = expElem ?? { kind: 'prim', name: 'any' };
       const inferredTypes: TypeNode[] = [];
       for (const a of args) {
-        let v = this.evalExpr(a, scope, undefined);
-        if (v.kind === 'array') {
-          for (const item of v.items) {
-            let iv = item;
-            if (expElem) {
-              iv = this.coerceLiteral(iv, expElem, a);
-              this.checkValue(iv, expElem, a, `${name} 元素`);
+        const rawValues = this.evalArgRawValues(a, scope, undefined);
+        for (const rawValue of rawValues) {
+          let v = rawValue;
+          if (v.kind === 'array') {
+            for (const item of v.items) {
+              let iv = item;
+              if (expElem) {
+                iv = this.coerceLiteral(iv, expElem, a);
+                this.checkValue(iv, expElem, a, `${name} 元素`);
+              }
+              items.push(iv);
+              inferredTypes.push(this.valueType(iv));
             }
-            items.push(iv);
-            inferredTypes.push(this.valueType(iv));
+          } else {
+            if (expElem) {
+              v = this.coerceLiteral(v, expElem, a);
+              this.checkValue(v, expElem, a, `${name} 元素`);
+            }
+            items.push(v);
+            inferredTypes.push(this.valueType(v));
           }
-        } else {
-          if (expElem) {
-            v = this.coerceLiteral(v, expElem, a);
-            this.checkValue(v, expElem, a, `${name} 元素`);
-          }
-          items.push(v);
-          inferredTypes.push(this.valueType(v));
         }
       }
       if (!expElem && inferredTypes.length > 0) {
@@ -2870,7 +2953,7 @@ export class Compiler {
       argcError(2, 3);
       const target = ev(0);
       const start = needInt(ev(1), '起点', args[1]);
-      const end = args.length >= 3 ? needInt(ev(2), '终点', args[2]) : undefined;
+      const end = argCount >= 3 ? needInt(ev(2), '终点', args[2]) : undefined;
       if (target.kind === 'array') {
         const len = target.items.length;
         const norm = (i: number) => (i < 0 ? Math.max(len + i, 0) : Math.min(i, len));
@@ -2946,8 +3029,8 @@ export class Compiler {
       if (target.kind !== 'array') {
         this.fail(`push 需要数组，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
       }
-      for (let i = 1; i < args.length; i++) {
-        let v = this.evalExpr(args[i], scope, target.elemType);
+      for (let i = 1; i < argCount; i++) {
+        let v = ev(i);
         v = this.coerceLiteral(v, target.elemType, args[i]);
         this.checkValue(v, target.elemType, args[i], '数组元素');
         target.items.push(v);
@@ -2958,9 +3041,9 @@ export class Compiler {
     if (name === 'range') {
       argcError(1, 3);
       const start = needInt(ev(0), '起点', args[0]);
-      const begin = args.length >= 2 ? start : 0;
-      const stop = args.length >= 2 ? needInt(ev(1), '终点', args[1]) : start;
-      const step = args.length >= 3 ? needInt(ev(2), '步长', args[2]) : 1;
+      const begin = argCount >= 2 ? start : 0;
+      const stop = argCount >= 2 ? needInt(ev(1), '终点', args[1]) : start;
+      const step = argCount >= 3 ? needInt(ev(2), '步长', args[2]) : 1;
       if (step === 0) this.fail('range 的步长不能为 0', args[2] ?? call);
       const items: Value[] = [];
       const limit = this.options.maxLoopIterations;
@@ -2991,7 +3074,7 @@ export class Compiler {
       argcError(2, 3);
       const target = ev(0);
       const keyVal = ev(1);
-      const fallback = args.length >= 3 ? ev(2) : NULL_VALUE;
+      const fallback = argCount >= 3 ? ev(2) : NULL_VALUE;
       if (target.kind === 'object') {
         const key = this.toObjectKey(keyVal, args[1]);
         return [target.entries.has(key) ? target.entries.get(key)! : fallback];
@@ -3025,7 +3108,7 @@ export class Compiler {
         if (keyVal.kind === 'array') this.fail('数组下标必须是数字', args[1]);
         const idx = this.toIndex(keyVal, args[1]);
         if (typeof idx !== 'number') this.fail('数组下标必须是数字', args[1]);
-        let value = this.evalExpr(args[2], scope, target.elemType);
+        let value = ev(2);
         value = this.coerceLiteral(value, target.elemType, args[2]);
         this.checkValue(value, target.elemType, args[2], '数组元素');
         if (idx < 0) this.fail('数组下标不能为负数', args[1]);
@@ -3094,7 +3177,7 @@ export class Compiler {
     if (name === 'merge') {
       argcError(2, 9999);
       const entries = new Map<string, Value>();
-      for (let i = 0; i < args.length; i++) {
+      for (let i = 0; i < argCount; i++) {
         const v = ev(i);
         if (v.kind !== 'object') {
           this.fail(`merge 需要对象，得到类型 ${this.displayType(this.valueType(v))}`, args[i]);
@@ -3143,8 +3226,8 @@ export class Compiler {
     if (name === 'unpack') {
       argcError(1, 1);
       const v = ev(0);
-      if (v.kind === 'array') return [{ kind: 'multi', items: v.items.slice() }];
-      if (v.kind === 'multi') return [v];
+      if (v.kind === 'array') return v.items.slice();
+      if (v.kind === 'multi') return v.items.slice();
       this.fail(`unpack 需要数组，得到类型 ${this.displayType(this.valueType(v))}`, call);
     }
 
@@ -3232,8 +3315,8 @@ export class Compiler {
     }
 
     if (name === 'isAssignable') {
-      if (args.length !== 0) {
-        this.fail(`isAssignable 不接受值参数，得到 ${args.length} 个`, call);
+      if (argCount !== 0) {
+        this.fail(`isAssignable 不接受值参数，得到 ${argCount} 个`, call);
       }
       if (!call.typeArgs || call.typeArgs.length !== 2) {
         this.fail('isAssignable 需要 2 个类型参数，应写成 isAssignable<To From>()', call);
@@ -3244,14 +3327,14 @@ export class Compiler {
     }
 
     if (name === 'cast') {
-      if (args.length !== 1) {
-        this.fail(`cast 需要 1 个值参数，得到 ${args.length} 个`, call);
+      if (argCount !== 1) {
+        this.fail(`cast 需要 1 个值参数，得到 ${argCount} 个`, call);
       }
       if (!call.typeArgs || call.typeArgs.length !== 1) {
         this.fail('cast 需要 1 个类型参数，应写成 cast<T>(value)', call);
       }
       const target = this.resolveType(call.typeArgs[0]);
-      const v = this.evalExpr(args[0], scope, undefined);
+      const v = ev(0);
       return [this.castValue(v, target, args[0])];
     }
 
@@ -3325,7 +3408,7 @@ export class Compiler {
           return this.callThunk(fnVal, [], call);
         });
       }
-      if (args.length >= 3) {
+      if (argCount >= 3) {
         return this.withNarrowing(scope, narrowing.else, () => {
           const fnVal = ev(2);
           return this.callThunk(fnVal, [], call);
@@ -3343,7 +3426,7 @@ export class Compiler {
       let iterations = 0;
       while (true) {
         const condRaw = this.callThunk(condFn, [], call);
-        const condVal = this.collapseValues(condRaw);
+        const condVal = this.singleResultValue(condRaw);
         if (!this.truthy(condVal)) break;
         iterations++;
         if (iterations > this.options.maxLoopIterations) {
@@ -3392,7 +3475,7 @@ export class Compiler {
       const a = this.operandToXcl(ev(0), call);
       const b = this.operandToXcl(ev(1), call);
       let mod = '';
-      if (args.length === 3) {
+      if (argCount === 3) {
         const m = ev(2);
         if (m.kind !== 'word') this.fail('XCL 修饰符需要 word', args[2]);
         const allowed = modifiersForXcl(name);
