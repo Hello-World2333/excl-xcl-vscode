@@ -144,7 +144,9 @@ const EXCL_BUILTINS: Record<string, BuiltinDoc> = {
   toString: { signature: 'toString(x)', summary: '任意值转字符串。' },
   unpack: { signature: 'unpack(arr)', summary: '数组转为多返回值。' },
   getLength: { signature: 'getLength(x)', summary: '数组/字符串/对象长度（对象为键数）。' },
-  typeof: { signature: 'typeof(x)', summary: '返回类型名字符串。' },
+  typeof: { signature: 'typeof(x)', summary: '返回类型名字符串；细粒度对象类型与泛型内返回展开的静态类型，同时保留基础类别比较。' },
+  cast: { signature: 'cast<Type>(value)', summary: '无视类型兼容检查的强制运行时转换；数组递归转换，联合类型按成员尝试，细粒度对象只重标记类型。' },
+  isAssignable: { signature: 'isAssignable<To, From>()', summary: '判断 From 类型能否赋值给 To 类型，返回 bool；接收 2 个类型参数、0 个值参数。' },
   require: { signature: 'require(path)', summary: '加载另一个 EXCL 文件并返回其顶层 return 值；无顶层 return 返回 null。' },
   print: { signature: 'print(...)', summary: '编译期打印（stderr 前缀 [print]），返回 null。' },
   error: { signature: 'error(msg)', summary: '抛出可被 try 捕获的编译期错误。' },
@@ -177,12 +179,12 @@ const EXCL_TYPES: Record<string, string> = {
   void: '无返回值。',
   any: '任意类型，与任意类型互相可赋值。',
   function: '函数类型。',
-  object: '动态键值对象，字面量 { a="b" }，支持 $o.a / $o["a"]。',
+  object: '动态键值对象，字面量 { a="b" }，支持 $o.a / $o["a"]；也支持细粒度对象类型 {a:number b:string}（字段冒号紧贴）。',
   Array: '数组泛型：Array<T> 等价于 T[]。',
 };
 
 const EXCL_KEYWORD_INFO: Record<string, string> = {
-  fn: '函数字面量：`fn(a:number b:number=2 { ... })`。',
+  fn: '函数字面量：`fn(a:number b:number=2 { ... })`；泛型函数写成 `fn<T, U>(...)`（尖括号紧贴 fn）。',
   return: '从函数或文件模块返回；文件顶层 return 是模块返回值。',
   type: '类型别名声明：`type<Array<word[3]>>("MyType")`。',
   true: '布尔字面量 true。',
@@ -264,7 +266,7 @@ function collectExclSymbols(text: string): ExclSymbol[] {
       const nameIndex = line.indexOf(name, assign[1].length);
       const typeText = (assign[3] ?? '').trim();
       const afterEq = line.slice(line.indexOf('=', assign[0].length - 1) + 1);
-      const isFunction = /\bfn\s*\(/.test(afterEq) || /^\s*fn\b/.test(afterEq);
+      const isFunction = /\bfn\s*(?:<[^>]*>\s*)?\(/.test(afterEq) || /^\s*fn\b/.test(afterEq);
       const detail = isFunction
         ? `函数${typeText ? `: ${typeText}` : ''}`
         : `变量${typeText ? `: ${typeText}` : ''}`;
@@ -272,7 +274,7 @@ function collectExclSymbols(text: string): ExclSymbol[] {
     }
 
     // 函数参数：fn(a:Type b:Type=default { ... })
-    const fnRegex = /\bfn\s*\(/g;
+    const fnRegex = /\bfn\s*(?:<[^>]*>\s*)?\(/g;
     let fnMatch: RegExpExecArray | null;
     while ((fnMatch = fnRegex.exec(line)) !== null) {
       const open = fnMatch.index + fnMatch[0].length - 1;
@@ -1099,6 +1101,24 @@ function scanExclTypeAtom(tokens: Token[], start: number): number {
     i = inner;
     if (isPunctToken(tokens[i], ')')) i += 1;
     else return -1;
+  } else if (isPunctToken(tok, '{')) {
+    i += 1;
+    while (i < tokens.length && !isPunctToken(tokens[i], '}')) {
+      if (isPunctToken(tokens[i], ',') || isPunctToken(tokens[i], ';')) {
+        i += 1;
+        continue;
+      }
+      const key = tokens[i];
+      if (!key || (key.type !== 'ident' && key.type !== 'string')) return -1;
+      i += 1;
+      if (!isPunctToken(tokens[i], ':')) return -1;
+      i += 1;
+      const fieldType = scanExclTypeExpr(tokens, i);
+      if (fieldType < 0) return -1;
+      i = fieldType;
+    }
+    if (!isPunctToken(tokens[i], '}')) return -1;
+    i += 1;
   } else if (tok.type === 'ident') {
     i += 1;
     if (isPunctToken(tokens[i], '<')) {
@@ -1137,13 +1157,46 @@ function scanExclTypeExpr(tokens: Token[], start: number): number {
   return i;
 }
 
+function skipGenericArgs(tokens: Token[], start: number): number {
+  const lt = tokens[start];
+  if (!lt || !isPunctToken(lt, '<')) return -1;
+  let depth = 0;
+  for (let j = start; j < tokens.length; j += 1) {
+    if (isPunctToken(tokens[j], '<')) depth += 1;
+    else if (isPunctToken(tokens[j], '>')) {
+      depth -= 1;
+      if (depth === 0) return j + 1;
+    } else if (isPunctToken(tokens[j], '{') || isPunctToken(tokens[j], ';')) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+function isGenericCallHead(tokens: Token[], index: number): boolean {
+  const tok = tokens[index];
+  const lt = tokens[index + 1];
+  if (!tok || tok.type !== 'ident') return false;
+  if (!lt || !isPunctToken(lt, '<') || !tokensAdjacent(tok, lt)) return false;
+  const afterGeneric = skipGenericArgs(tokens, index + 1);
+  if (afterGeneric < 0) return false;
+  const open = tokens[afterGeneric];
+  return Boolean(open && isPunctToken(open, '(') && tokensAdjacent(tokens[afterGeneric - 1], open));
+}
+
 function isFnLiteralStart(tokens: Token[], index: number): boolean {
   const fnTok = tokens[index];
-  const open = tokens[index + 1];
   if (!fnTok || fnTok.type !== 'ident' || fnTok.value !== 'fn') return false;
-  if (!open || !isPunctToken(open, '(') || !tokensAdjacent(fnTok, open)) return false;
+  let openIndex = index + 1;
+  if (isPunctToken(tokens[openIndex], '<') && tokensAdjacent(fnTok, tokens[openIndex])) {
+    const afterGeneric = skipGenericArgs(tokens, openIndex);
+    if (afterGeneric < 0) return false;
+    openIndex = afterGeneric;
+  }
+  const open = tokens[openIndex];
+  if (!open || !isPunctToken(open, '(') || !tokensAdjacent(tokens[openIndex - 1], open)) return false;
   let depth = 0;
-  for (let j = index + 1; j < tokens.length; j += 1) {
+  for (let j = openIndex; j < tokens.length; j += 1) {
     if (isPunctToken(tokens[j], '(')) depth += 1;
     else if (isPunctToken(tokens[j], ')')) {
       depth -= 1;
@@ -1309,6 +1362,8 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
     } else if (next && nextTight && isPunctValue(next, [':', '=', ':='])) {
       kind = 'variable';
     } else if (next && nextTight && isPunctToken(next, '(')) {
+      kind = EXCL_BUILTINS[tok.value] ? 'builtinFunction' : 'function';
+    } else if (next && nextTight && isPunctToken(next, '<') && isGenericCallHead(tokens, i)) {
       kind = EXCL_BUILTINS[tok.value] ? 'builtinFunction' : 'function';
     } else if (dict.get(tok.value)) {
       kind = 'dictionaryWord';
