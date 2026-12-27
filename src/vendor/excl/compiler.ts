@@ -110,6 +110,7 @@ export type Value =
   | { kind: 'null' }
   | { kind: 'array'; items: Value[]; elemType: TypeNode; fixedLen?: number }
   | { kind: 'fn'; params: Param[]; typeParams?: string[]; body: Stmt[]; closure: Scope; debugName?: string; sourcePath?: string; typeBindings?: Map<string, TypeNode> }
+  | { kind: 'builtin'; name: string }
   | { kind: 'object'; entries: Map<string, Value>; type?: TypeNode }
   | { kind: 'multi'; items: Value[] };
 
@@ -1637,6 +1638,7 @@ export class Compiler {
       case 'null':
         return { kind: 'prim', name: 'null' };
       case 'fn':
+      case 'builtin':
         return { kind: 'prim', name: 'function' };
       case 'object':
         return v.type ?? { kind: 'prim', name: 'object' };
@@ -1759,9 +1761,23 @@ export class Compiler {
         case 'assignTarget':
           this.executeAssignTarget(stmt, scope);
           break;
-        case 'expr':
+        case 'expr': {
+          if (stmt.expr.kind === 'ident') {
+            const name = stmt.expr.name;
+            const binding = scope.lookup(name);
+            const builtinName = binding
+              ? (binding.value.kind === 'builtin' ? binding.value.name : null)
+              : (BUILTINS.has(name) ? name : null);
+            if (builtinName) {
+              this.fail(
+                `内置函数 ${builtinName} 不能裸写为语句；调用请写成 ${name}(...)，引用函数值请赋值或传参`,
+                stmt.expr,
+              );
+            }
+          }
           this.evalExpr(stmt.expr, scope, undefined);
           break;
+        }
         case 'block': {
           const child = new Scope(scope);
           this.executeStmts(stmt.body, child);
@@ -1922,6 +1938,9 @@ export class Compiler {
         if (binding) {
           value = binding.value;
           variableRef = { binding, name: expr.name, node: expr };
+        } else if (BUILTINS.has(expr.name)) {
+          // 内建函数是一等函数值：既可以 return(...) 直接调用，也可以 r=return / r(x)。
+          value = { kind: 'builtin', name: expr.name };
         } else {
           value = { kind: 'word', name: expr.name };
         }
@@ -2415,10 +2434,16 @@ export class Compiler {
       const name = call.callee.name;
       const binding = scope.lookup(name);
       if (binding) {
-        if (binding.value.kind !== 'fn') {
-          this.fail(`类型 ${this.displayType(this.valueType(binding.value))} 不可调用`, call.callee);
+        if (binding.value.kind === 'fn') {
+          return this.callUserFunctionWithHints(binding.value, call, scope);
         }
-        return this.callUserFunctionWithHints(binding.value, call, scope);
+        if (binding.value.kind === 'builtin') {
+          if (call.typeArgs && binding.value.name !== 'cast' && binding.value.name !== 'isAssignable') {
+            this.fail(`内置函数 ${binding.value.name} 不接受类型参数`, call.callee);
+          }
+          return this.evalBuiltinRaw(binding.value.name, call, scope, expected);
+        }
+        this.fail(`类型 ${this.displayType(this.valueType(binding.value))} 不可调用`, call.callee);
       }
       if (BUILTINS.has(name)) {
         if (call.typeArgs && name !== 'cast' && name !== 'isAssignable') {
@@ -2430,10 +2455,16 @@ export class Compiler {
       this.fail(`未定义的函数：${name}`, call.callee);
     }
     const calleeValue = this.evalExpr(call.callee, scope, undefined);
-    if (calleeValue.kind !== 'fn') {
-      this.fail(`类型 ${this.displayType(this.valueType(calleeValue))} 不可调用`, call.callee);
+    if (calleeValue.kind === 'fn') {
+      return this.callUserFunctionWithHints(calleeValue, call, scope);
     }
-    return this.callUserFunctionWithHints(calleeValue, call, scope);
+    if (calleeValue.kind === 'builtin') {
+      if (call.typeArgs && calleeValue.name !== 'cast' && calleeValue.name !== 'isAssignable') {
+        this.fail(`内置函数 ${calleeValue.name} 不接受类型参数`, call.callee);
+      }
+      return this.evalBuiltinRaw(calleeValue.name, call, scope, expected);
+    }
+    this.fail(`类型 ${this.displayType(this.valueType(calleeValue))} 不可调用`, call.callee);
   }
 
   staticExprType(expr: Expr, scope: Scope, value: Value): TypeNode {
@@ -2703,14 +2734,10 @@ export class Compiler {
 
       try {
         const body = fn.body;
-        if (body.length > 0 && body[body.length - 1].kind === 'expr') {
+        const last = body.length > 0 ? body[body.length - 1] : undefined;
+        if (last && last.kind === 'expr' && last.expr.kind === 'call') {
           if (body.length > 1) this.executeStmts(body.slice(0, -1), frame);
-          const last = body[body.length - 1] as Extract<Stmt, { kind: 'expr' }>;
-          if (last.expr.kind === 'call') {
-            return this.flattenMultiValues(this.evalCallRaw(last.expr, frame, undefined));
-          }
-          const v = this.evalExpr(last.expr, frame, undefined);
-          return [v];
+          return this.flattenMultiValues(this.evalCallRaw(last.expr, frame, undefined));
         }
         this.executeStmts(body, frame);
       } catch (e) {
@@ -3559,7 +3586,7 @@ export class Compiler {
         case 'object':
           return v.kind === 'object' ? v : failCast('object');
         case 'function':
-          return v.kind === 'fn' ? v : failCast('function');
+          return v.kind === 'fn' || v.kind === 'builtin' ? v : failCast('function');
       }
     }
     if (t.kind === 'object') {
@@ -3647,6 +3674,8 @@ export class Compiler {
       }
       case 'fn':
         return a === (b as typeof a);
+      case 'builtin':
+        return a.name === (b as typeof a).name;
       case 'multi': {
         const bb = b as typeof a;
         if (a.items.length !== bb.items.length) return false;
@@ -3670,6 +3699,7 @@ export class Compiler {
       case 'array':
         return 'array';
       case 'fn':
+      case 'builtin':
         return 'function';
       case 'object':
         return 'object';
@@ -3694,6 +3724,8 @@ export class Compiler {
         return `[${v.items.map((it) => this.formatValue(it)).join(' ')}]`;
       case 'fn':
         return '<fn>';
+      case 'builtin':
+        return `<fn:${v.name}>`;
       case 'object':
         return `{ ${[...v.entries.entries()]
           .map(([k, val]) => `${JSON.stringify(k)}: ${this.formatNestedValue(val)}`)
