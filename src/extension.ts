@@ -198,6 +198,9 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
     try {
       if (message.type === 'insert' && typeof message.text === 'string') {
         await insertIntoEditor(getTargetUri(), message.text, message.replaceSelection === true);
+        if (mode === 'converter' && message.closePanel === true) {
+          panel.dispose();
+        }
       } else if (message.type === 'copy' && typeof message.text === 'string') {
         await vscode.env.clipboard.writeText(message.text);
         void vscode.window.showInformationMessage('已复制到剪贴板。');
@@ -346,8 +349,8 @@ function updatePreview(): void {
       renderError = document.languageId === 'excl' ? '当前 EXCL 文件没有可预览的 XCL 输出。' : '当前 XCL 文件为空。';
     } else {
       const rendered = renderXclSvg(xcl, getDictionary(), {
-        cell: 192,
-        padding: 20,
+        cell: 72,
+        padding: 16,
         stroke: 'currentColor',
         background: 'transparent',
         strokeWidth: 0.068,

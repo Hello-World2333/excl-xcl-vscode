@@ -50,3 +50,4 @@ npm run vsix
 - `src/vendor/excl/`、`src/vendor/xcl/`：编译器和渲染器的只读内嵌副本。
 - `src/webview/`：换算器/搜索 webview 与兴语换算逻辑（来自 `linyun-xing-wiki` 的只读副本）。
 - `syntaxes/`、`snippets/`、`language-configuration.*.json`：语法高亮与编辑器配置。
+- 搜索面板键盘操作：`Enter` 搜索，`↓`/`↑` 在结果间移动，卡片上按 `Enter` 直接插入 XCL，`Esc` 返回搜索框，`Home`/`End` 跳到首尾，`Ctrl/Cmd+K` 聚焦搜索框。

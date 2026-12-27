@@ -130,7 +130,7 @@ function renderConverter(prefill: string): void {
     <header class="page-header">
       <div>
         <h1>EXCL / XCL 换算器</h1>
-        <p class="subtitle">与 linyun-xing-wiki 一致的精确七进制 / 十进制与兴人单位换算；输入后预览 XCL 字形，按 <kbd>Enter</kbd> 或点击按钮插入编辑器。</p>
+        <p class="subtitle">与 linyun-xing-wiki 一致的精确七进制 / 十进制与兴人单位换算；输入后预览 XCL 字形。按 <kbd>Enter</kbd> 插入并自动关闭面板，或点击按钮插入并保留面板。</p>
       </div>
     </header>
     <section class="panel converter-panel">
@@ -180,12 +180,18 @@ function renderConverter(prefill: string): void {
 
   input.addEventListener('input', update);
   input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    if (
+      event.key === 'Enter' &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.isComposing
+    ) {
       const choice = firstInsertable(currentConversions);
       if (choice?.xcl) {
         event.preventDefault();
-        vscode.postMessage({ type: 'insert', text: choice.xcl, replaceSelection: true });
-        toast(`已发送插入：${choice.xcl}`);
+        vscode.postMessage({ type: 'insert', text: choice.xcl, replaceSelection: true, closePanel: true });
       }
     }
   });
@@ -249,7 +255,7 @@ interface SearchItem {
   previewError?: string;
 }
 
-function searchCard(item: SearchItem): string {
+function searchCard(item: SearchItem, index = 0): string {
   const definitions = item.definitions ?? [];
   const definitionHtml = definitions
     .map((definition) => {
@@ -279,7 +285,7 @@ function searchCard(item: SearchItem): string {
   const preview = item.previewSvg
     ? `<div class="glyph-preview search-preview">${item.previewSvg}</div>`
     : `<div class="glyph-preview search-preview"><span class="muted">${escapeHtml(item.previewError || '无预览')}</span></div>`;
-  return `<article class="glyph-card">
+  return `<article class="glyph-card" tabindex="0" role="article" data-index="${index}" data-xcl="${escapeHtml(item.xcl ?? '')}" aria-label="结果 ${index + 1}：${escapeHtml(item.xcl ?? '无 XCL')}">
     ${preview}
     <div class="glyph-card-body">
       <div class="glyph-card-head">
@@ -310,7 +316,7 @@ function renderSearch(prefill: string): void {
     </header>
     <form id="search-form" class="search-panel">
       <input id="search-input" class="text-input" type="search" autocomplete="off" spellcheck="false"
-        placeholder="输入中文、XCL 或构件，例如：水、lr(me you)、head" value="${escapeHtml(prefill)}">
+        aria-label="搜索 XWiki 字形" placeholder="输入中文、XCL 或构件，例如：水、lr(me you)、head" value="${escapeHtml(prefill)}">
       <div class="search-options">
         <label class="select-label">模式
           <select id="search-mode">
@@ -321,8 +327,11 @@ function renderSearch(prefill: string): void {
         <label class="checkbox-label"><input id="community-only" type="checkbox"> 仅看自造字 / 社区释义</label>
         <button class="primary" type="submit">搜索</button>
       </div>
+      <div class="search-keyboard-hint muted small">
+        <kbd>Enter</kbd> 搜索 · <kbd>↓</kbd>/<kbd>↑</kbd> 选择结果 · <kbd>Enter</kbd> 插入 XCL · <kbd>Esc</kbd> 返回搜索框 · <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>K</kbd> 聚焦搜索
+      </div>
     </form>
-    <div id="search-status" class="search-status muted"></div>
+    <div id="search-status" class="search-status muted" aria-live="polite"></div>
     <div id="search-results" class="search-results"></div>
   </div>`;
 
@@ -334,11 +343,47 @@ function renderSearch(prefill: string): void {
   const results = document.getElementById('search-results') as HTMLElement;
   let requestId = 0;
   let pendingId = 0;
+  let searched = false;
+  let cards: HTMLElement[] = [];
+  let selectedIndex = -1;
+
+  const insertXcl = (text: string): void => {
+    if (!text) {
+      toast('该结果没有可插入的 XCL');
+      return;
+    }
+    vscode.postMessage({ type: 'insert', text, replaceSelection: false });
+    toast(`已发送插入：${text}`);
+  };
+
+  const updateSelection = (index: number, focusCard: boolean): void => {
+    if (cards.length === 0) {
+      selectedIndex = -1;
+      return;
+    }
+    if (index < 0) index = cards.length - 1;
+    if (index >= cards.length) index = 0;
+    selectedIndex = index;
+    cards.forEach((card, cardIndex) => {
+      const selected = cardIndex === selectedIndex;
+      card.classList.toggle('keyboard-selected', selected);
+      card.setAttribute('aria-selected', selected ? 'true' : 'false');
+    });
+    const card = cards[selectedIndex];
+    if (!card) return;
+    if (focusCard) card.focus({ preventScroll: true });
+    if (typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  };
 
   const runSearch = () => {
     const query = input.value.trim();
+    searched = true;
     const id = ++requestId;
     pendingId = id;
+    selectedIndex = -1;
+    cards = [];
     status.textContent = query ? `正在搜索「${query}」…` : '正在加载字形列表…';
     results.innerHTML = '<div class="empty-state"><div class="empty-title">搜索中…</div></div>';
     vscode.postMessage({
@@ -355,6 +400,64 @@ function renderSearch(prefill: string): void {
     runSearch();
   });
 
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' && cards.length > 0) {
+      event.preventDefault();
+      updateSelection(0, true);
+    } else if (event.key === 'ArrowUp' && cards.length > 0) {
+      event.preventDefault();
+      updateSelection(cards.length - 1, true);
+    } else if (event.key === 'Escape' && input.value) {
+      event.preventDefault();
+      input.value = '';
+      input.focus();
+    }
+  });
+
+  results.addEventListener('keydown', (event) => {
+    const target = event.target as HTMLElement;
+    if (target.closest('button, a, input, select, textarea')) return;
+    const card = target.closest<HTMLElement>('.glyph-card');
+    if (!card) return;
+    const index = Number(card.dataset.index);
+    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      updateSelection((Number.isFinite(index) ? index : selectedIndex) + 1, true);
+    } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      updateSelection((Number.isFinite(index) ? index : selectedIndex) - 1, true);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      updateSelection(0, true);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      updateSelection(cards.length - 1, true);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      insertXcl(card.dataset.xcl ?? '');
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      input.focus();
+      input.select();
+    }
+  });
+
+  results.addEventListener('focusin', (event) => {
+    const target = event.target as HTMLElement;
+    if (target.closest('button, a, input, select, textarea')) return;
+    const card = target.closest<HTMLElement>('.glyph-card');
+    if (!card) return;
+    const index = Number(card.dataset.index);
+    if (Number.isFinite(index)) {
+      selectedIndex = index;
+      cards.forEach((item, cardIndex) => {
+        const selected = cardIndex === selectedIndex;
+        item.classList.toggle('keyboard-selected', selected);
+        item.setAttribute('aria-selected', selected ? 'true' : 'false');
+      });
+    }
+  });
+
   results.addEventListener('click', (event) => {
     const target = (event.target as HTMLElement).closest('[data-action]') as HTMLButtonElement | null;
     if (!target || target.disabled) return;
@@ -362,11 +465,39 @@ function renderSearch(prefill: string): void {
     if (!text) return;
     const action = target.dataset.action;
     if (action === 'insert') {
-      vscode.postMessage({ type: 'insert', text, replaceSelection: false });
-      toast(`已发送插入：${text}`);
+      insertXcl(text);
     } else if (action === 'copy') {
       vscode.postMessage({ type: 'copy', text });
       toast('已复制到剪贴板');
+    }
+  });
+
+  mode.addEventListener('change', () => {
+    if (searched) runSearch();
+  });
+  communityOnly.addEventListener('change', () => {
+    if (searched) runSearch();
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      input.focus();
+      input.select();
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    const tag = target?.tagName ?? '';
+    if (event.key === '/' && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA' && !target?.isContentEditable) {
+      event.preventDefault();
+      input.focus();
+      input.select();
+      return;
+    }
+    if (event.key === 'Escape' && target && target !== input) {
+      event.preventDefault();
+      input.focus();
+      input.select();
     }
   });
 
@@ -374,8 +505,18 @@ function renderSearch(prefill: string): void {
     const message = event.data as Record<string, any>;
     if (message.type === 'search.prefill' && typeof message.text === 'string') {
       input.value = message.text;
-      if (message.text.trim()) runSearch();
-      input.focus();
+      if (message.text.trim()) {
+        runSearch();
+      } else {
+        requestId += 1;
+        pendingId = requestId;
+        cards = [];
+        selectedIndex = -1;
+        status.textContent = '';
+        results.innerHTML = `<div class="empty-state"><div class="empty-title">搜索 XWiki 字典</div><p>输入关键词后按 Enter 搜索；结果中用 ↑/↓ 选择，按 Enter 直接插入 XCL，Esc 回到搜索框。</p></div>`;
+        input.focus();
+        input.select();
+      }
       return;
     }
     if (message.type === 'xwiki.results') {
@@ -391,12 +532,18 @@ function renderSearch(prefill: string): void {
       }
       status.textContent = notes.join(' · ');
       if (items.length === 0) {
+        cards = [];
+        selectedIndex = -1;
         results.innerHTML = `<div class="empty-state"><div class="empty-title">没有匹配的字形</div><p>可以换一个中文关键词、XCL 结构或关闭「仅看自造字」再试。</p></div>`;
       } else {
-        results.innerHTML = items.map(searchCard).join('');
+        results.innerHTML = items.map((item, index) => searchCard(item, index)).join('');
+        cards = Array.from(results.querySelectorAll<HTMLElement>('.glyph-card'));
+        selectedIndex = -1;
       }
     } else if (message.type === 'xwiki.error') {
       if (message.requestId !== pendingId) return;
+      cards = [];
+      selectedIndex = -1;
       status.textContent = '搜索失败';
       results.innerHTML = `<div class="error-box">${escapeHtml(message.message ?? '未知错误')}<br><span class="muted small">可在设置中修改 exclXcl.xwikiApiBaseUrl。</span></div>`;
     }
@@ -406,10 +553,9 @@ function renderSearch(prefill: string): void {
     runSearch();
   } else {
     input.focus();
-    results.innerHTML = `<div class="empty-state"><div class="empty-title">搜索 XWiki 字典</div><p>可以搜索游戏词典与社区自造字；勾选「仅看自造字 / 社区释义」只看社区贡献字形。</p></div>`;
+    results.innerHTML = `<div class="empty-state"><div class="empty-title">搜索 XWiki 字典</div><p>输入关键词后按 Enter 搜索；结果中用 ↑/↓ 选择，按 Enter 直接插入 XCL，Esc 回到搜索框。</p></div>`;
   }
 }
-
 
 /* ================================================================== *
  * 实时预览
