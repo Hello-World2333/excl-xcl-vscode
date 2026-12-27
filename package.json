@@ -2,7 +2,7 @@
   "name": "excl-xcl-vscode",
   "displayName": "EXCL / XCL 语言工具",
   "description": "EXCL 与 XCL 的语法高亮、LSP（诊断/补全/跳转定义/重命名/悬停/文档符号）、实时预览、兴语换算器和 XWiki 自造字搜索。",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "publisher": "linyun-host",
   "license": "MIT",
   "engines": {
@@ -159,11 +159,6 @@
           "type": "string",
           "default": "https://ipv4.linyun.host:62343/proxy/linyun/xwiki/",
           "description": "XWiki 公开 API 基地址（以 / 结尾），用于“搜索 XWiki 自造字”。"
-        },
-        "exclXcl.preview.lockedFile": {
-          "type": "string",
-          "default": "",
-          "description": "锁定实时预览的文件路径（绝对路径或相对于工作区根目录）。留空则跟随当前编辑器切换；填写后切换文件不会改变预览目标。"
         }
       }
     },

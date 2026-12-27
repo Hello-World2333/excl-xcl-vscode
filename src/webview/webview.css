@@ -73,6 +73,15 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 button.primary { background: var(--button-bg); border-color: var(--button-bg); color: var(--button-fg); }
 button.primary:hover:not(:disabled) { background: var(--button-hover); border-color: var(--button-hover); }
 button.ghost { background: transparent; }
+button[aria-pressed="true"] {
+  background: var(--button-bg);
+  border-color: var(--button-bg);
+  color: var(--button-fg);
+}
+button[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--button-hover);
+  border-color: var(--button-hover);
+}
 
 code, pre {
   font-family: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);

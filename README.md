@@ -1,6 +1,6 @@
 # EXCL / XCL 语言工具（VS Code 插件）
 
-面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.10。
+面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.11。
 
 ## 功能
 
@@ -8,7 +8,7 @@
 - **LSP 语言服务**：
   - EXCL：调用 `@linyun-host/excl` 编译器做实时诊断（error 阻断、warning 可配置，`=` 更新值并保持绑定类型，改绑类型使用 `:=` 遮蔽；支持 `name:Type:=expr` 带类型遮蔽、TS 风格自动类型收窄、`cast<T>(value)` 强制转换、`fn<T>` 泛型函数、`isAssignable<To From>()` 类型兼容检查和细粒度对象类型 `{a:number b:string}`，`typeof` 在细粒度对象/泛型中返回展开类型），补全内建函数/类型/当前文件符号/字库内置文字，悬停文档（字库文字显示中文释义），跳转定义（变量、函数、参数、类型别名、宏、`#include`/`require` 路径），重命名（准备 + 全文件编辑），文件移动/重命名时通过 `workspace/willRenameFiles` 自动更新 `require(...)` 与 `#include "..."` 路径，文档符号，上下文感知语义高亮；跨 `require` 模块的诊断会发布并定位到原模块文件。
   - XCL：与 `@linyun-host/xcl` 渲染 CLI 相同的解析/展开/笔画上限诊断，补全结构函数、修饰符与词典文字，悬停显示词典释义，加载字库的语义高亮（区分内置文字、结构函数与修饰符）。
-- **实时预览**：`EXCL / XCL: 打开实时预览` 打开侧边预览面板；默认跟随当前 `.excl`/`.xcl` 编辑器实时更新，也可通过 `exclXcl.preview.lockedFile` 锁定单个文件，切换编辑器不影响预览目标。EXCL 在内存中编译成 XCL 后直接用与 xcl CLI 相同的 renderer 渲染（错误时显示诊断并暂停预览），XCL 直接渲染；支持缩放、诊断列表（跨文件错误显示所属文件名）、编译期 `print` 与 XCL 源码查看。
+- **实时预览**：`EXCL / XCL: 打开实时预览` 打开侧边预览面板；默认跟随当前 `.excl`/`.xcl` 编辑器实时更新；点击预览工具栏的“固定”按钮可锁定当前文件，切换编辑器不影响预览目标，再次点击“已固定”取消固定并恢复跟随。EXCL 在内存中编译成 XCL 后直接用与 xcl CLI 相同的 renderer 渲染（错误时显示诊断并暂停预览），XCL 直接渲染；支持缩放、诊断列表（跨文件错误显示所属文件名）、编译期 `print` 与 XCL 源码查看。
 - **换算器**：与 `linyun-xing-wiki` 的 `units / numeralDsl / unitSelection` 对齐的精确有理数换算，支持十进制/七进制、循环小数、兴人单位，实时渲染 XCL 字形，`Enter` 或按钮插入编辑器（替换选区）。
 - **XWiki 自造字搜索**：调用 linyun-xing-wiki 公开 API（默认 `https://ipv4.linyun.host:62343/proxy/linyun/xwiki/`），支持 `hybrid` / `literal` 检索和“仅看自造字/社区释义”，每个结果带 XCL 字形预览、释义、来源与插入/复制按钮。
 
@@ -21,7 +21,7 @@ npm test
 npm run vsix
 ```
 
-生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.10.vsix`（实际文件名以 `vsce` 输出为准）。
+生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.11.vsix`（实际文件名以 `vsce` 输出为准）。
 
 在 VS Code 中“扩展 → 从 VSIX 安装…”选择该文件即可。
 
@@ -39,7 +39,6 @@ npm run vsix
 
 - `exclXcl.diagnostics.enable`（默认 `true`）：启用/关闭实时诊断。
 - `exclXcl.diagnostics.disableWarnings`（默认 `false`）：禁用 EXCL warning。
-- `exclXcl.preview.lockedFile`（默认空字符串）：锁定实时预览的文件路径，支持绝对路径或相对于工作区根目录的路径；留空时跟随当前编辑器。
 - `exclXcl.xwikiApiBaseUrl`：XWiki 公开 API 基地址，默认生产地址。
 
 ## 目录

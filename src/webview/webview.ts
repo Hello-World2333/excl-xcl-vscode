@@ -572,7 +572,7 @@ interface PreviewDiagnostic {
 interface PreviewPayload {
   fileName?: string;
   languageId?: string;
-  locked?: boolean;
+  pinned?: boolean;
   xcl?: string;
   svg?: string;
   renderError?: string;
@@ -589,6 +589,7 @@ function renderPreview(): void {
         <p class="subtitle" id="preview-file">等待打开 .excl 或 .xcl 文件…</p>
       </div>
       <div class="preview-tools">
+        <button type="button" id="preview-pin" title="固定当前预览文件" aria-pressed="false">固定</button>
         <button type="button" id="preview-zoom-out" title="缩小">−</button>
         <span class="zoom-label" id="preview-zoom-label">100%</span>
         <button type="button" id="preview-zoom-in" title="放大">＋</button>
@@ -625,6 +626,7 @@ function renderPreview(): void {
   const printsDetails = document.getElementById('preview-prints-details') as HTMLDetailsElement;
   const printsPre = document.getElementById('preview-prints') as HTMLElement;
   const zoomLabel = document.getElementById('preview-zoom-label') as HTMLElement;
+  const pinButton = document.getElementById('preview-pin') as HTMLButtonElement;
   let zoom = 1;
 
   const applyZoom = () => {
@@ -643,8 +645,11 @@ function renderPreview(): void {
     const fileName = payload.fileName || '';
     const languageId = payload.languageId || '';
     const langLabel = languageId === 'excl' ? 'EXCL → XCL' : languageId === 'xcl' ? 'XCL' : '';
-    const lockLabel = payload.locked ? ' · 已锁定' : '';
-    fileEl.textContent = fileName ? `${fileName}${langLabel ? ` · ${langLabel}` : ''}${lockLabel}` : '等待打开 .excl 或 .xcl 文件…';
+    const pinLabel = payload.pinned ? ' · 已固定' : '';
+    pinButton.setAttribute('aria-pressed', payload.pinned ? 'true' : 'false');
+    pinButton.textContent = payload.pinned ? '已固定' : '固定';
+    pinButton.title = payload.pinned ? '取消固定，恢复跟随当前编辑器' : '固定当前预览文件，切换编辑器不改变预览目标';
+    fileEl.textContent = fileName ? `${fileName}${langLabel ? ` · ${langLabel}` : ''}${pinLabel}` : '等待打开 .excl 或 .xcl 文件…';
 
     const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics : [];
     const renderWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
@@ -709,6 +714,10 @@ function renderPreview(): void {
   });
   document.getElementById('preview-refresh')?.addEventListener('click', () => {
     vscode.postMessage({ type: 'preview.refresh' });
+  });
+  pinButton.addEventListener('click', () => {
+    const pinned = pinButton.getAttribute('aria-pressed') === 'true';
+    vscode.postMessage({ type: 'preview.pin', pinned: !pinned });
   });
 
   window.addEventListener('message', (event) => {

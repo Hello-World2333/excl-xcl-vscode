@@ -24,6 +24,7 @@ let converterTargetUri: string | undefined;
 let searchTargetUri: string | undefined;
 let previewPanel: vscode.WebviewPanel | undefined;
 let previewTargetUri: string | undefined;
+let previewPinned = false;
 let previewTimer: ReturnType<typeof setTimeout> | undefined;
 
 function getDictionary(): Dictionary {
@@ -187,6 +188,8 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
     else if (mode === 'search') searchPanel = undefined;
     else {
       previewPanel = undefined;
+      previewPinned = false;
+      previewTargetUri = undefined;
       if (previewTimer) {
         clearTimeout(previewTimer);
         previewTimer = undefined;
@@ -205,6 +208,17 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
         await vscode.env.clipboard.writeText(message.text);
         void vscode.window.showInformationMessage('已复制到剪贴板。');
       } else if (mode === 'preview' && (message.type === 'preview.ready' || message.type === 'preview.refresh')) {
+        void updatePreview();
+      } else if (mode === 'preview' && message.type === 'preview.pin') {
+        if (message.pinned === true && previewTargetUri) {
+          previewPinned = true;
+        } else if (message.pinned !== true) {
+          previewPinned = false;
+          const active = vscode.window.activeTextEditor;
+          if (active && isPreviewableDocument(active.document)) {
+            previewTargetUri = active.document.uri.toString();
+          }
+        }
         void updatePreview();
       } else if (message.type === 'xwiki.search') {
         const requestId = typeof message.requestId === 'number' ? message.requestId : 0;
@@ -286,60 +300,29 @@ function schedulePreview(delay = 120): void {
   }, delay);
 }
 
-function lockedPreviewPath(): string {
-  const config = vscode.workspace.getConfiguration('exclXcl');
-  return (config.get<string>('preview.lockedFile', '') || '').trim();
-}
-
-function lockedPreviewUri(): vscode.Uri | null {
-  const raw = lockedPreviewPath();
-  if (!raw) return null;
-  if (path.isAbsolute(raw)) return vscode.Uri.file(raw);
-  const folders = vscode.workspace.workspaceFolders ?? [];
-  for (const folder of folders) {
-    if (folder.uri.scheme !== 'file') continue;
-    const candidate = vscode.Uri.file(path.resolve(folder.uri.fsPath, raw));
-    if (fs.existsSync(candidate.fsPath)) return candidate;
-  }
-  if (folders.length > 0 && folders[0].uri.scheme === 'file') {
-    return vscode.Uri.file(path.resolve(folders[0].uri.fsPath, raw));
-  }
-  return vscode.Uri.file(path.resolve(raw));
-}
-
 async function updatePreview(): Promise<void> {
   if (!previewPanel) return;
   const panel = previewPanel;
-  const locked = lockedPreviewUri();
   let document: vscode.TextDocument | undefined;
-  if (locked) {
-    previewTargetUri = locked.toString();
-    document = vscode.workspace.textDocuments.find((item) => item.uri.toString() === previewTargetUri);
-    if (!document) {
-      try {
-        document = await vscode.workspace.openTextDocument(locked);
-      } catch {
-        document = undefined;
-      }
-    }
-  } else if (previewTargetUri) {
+  if (previewTargetUri) {
     document = vscode.workspace.textDocuments.find((item) => item.uri.toString() === previewTargetUri);
   }
-  if (!document && !locked && vscode.window.activeTextEditor && isPreviewableDocument(vscode.window.activeTextEditor.document)) {
+  if (!document && !previewPinned && vscode.window.activeTextEditor && isPreviewableDocument(vscode.window.activeTextEditor.document)) {
     document = vscode.window.activeTextEditor.document;
+    previewTargetUri = document.uri.toString();
   }
   if (!document || !isPreviewableDocument(document)) {
-    const detail = locked
-      ? `已锁定预览文件，但无法打开：${path.basename(locked.fsPath)}。请检查 exclXcl.preview.lockedFile 配置。`
-      : '请先打开 .excl 或 .xcl 文件；预览会自动跟随当前编辑器。';
     void panel.webview.postMessage({
       type: 'preview.update',
       payload: {
-        fileName: locked ? path.basename(locked.fsPath) : '',
+        fileName: '',
         languageId: '',
+        pinned: previewPinned,
         xcl: '',
         svg: '',
-        renderError: detail,
+        renderError: previewPinned
+          ? '已固定的预览文件已关闭或不可用，请取消固定后重新选择文件。'
+          : '请先打开 .excl 或 .xcl 文件；预览会自动跟随当前编辑器。',
         diagnostics: [],
         prints: [],
         warnings: [],
@@ -347,6 +330,7 @@ async function updatePreview(): Promise<void> {
     });
     return;
   }
+  previewTargetUri = document.uri.toString();
 
   const text = document.getText();
   const sourcePath = document.uri.scheme === 'file' ? document.uri.fsPath : undefined;
@@ -411,7 +395,7 @@ async function updatePreview(): Promise<void> {
     payload: {
       fileName: path.basename(document.fileName || document.uri.path),
       languageId: document.languageId,
-      locked: Boolean(locked),
+      pinned: previewPinned,
       xcl,
       svg,
       renderError,
@@ -426,13 +410,14 @@ function openPreview(): void {
   const editor = vscode.window.activeTextEditor;
   if (previewPanel) {
     previewPanel.reveal(vscode.ViewColumn.Beside);
-    if (!lockedPreviewUri() && editor && isPreviewableDocument(editor.document)) {
+    if (!previewPinned && editor && isPreviewableDocument(editor.document)) {
       previewTargetUri = editor.document.uri.toString();
     }
     void updatePreview();
     return;
   }
-  previewTargetUri = !lockedPreviewUri() && editor && isPreviewableDocument(editor.document) ? editor.document.uri.toString() : undefined;
+  previewPinned = false;
+  previewTargetUri = editor && isPreviewableDocument(editor.document) ? editor.document.uri.toString() : undefined;
   const panel = vscode.window.createWebviewPanel(
     'exclXcl.preview',
     'EXCL/XCL 实时预览',
@@ -486,29 +471,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('exclXcl.openPreview', openPreview),
     vscode.workspace.onDidChangeTextDocument((event) => {
       if (!previewPanel) return;
-      const locked = lockedPreviewUri();
-      if (locked) {
-        if (event.document.uri.toString() === locked.toString() && isPreviewableDocument(event.document)) {
-          schedulePreview();
-        }
-        return;
-      }
       if (event.document.uri.toString() !== previewTargetUri) return;
       if (isPreviewableDocument(event.document)) schedulePreview();
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
-      if (!previewPanel || lockedPreviewUri()) return;
+      if (!previewPanel || previewPinned) return;
       if (!editor || !isPreviewableDocument(editor.document)) return;
       const uri = editor.document.uri.toString();
       if (uri !== previewTargetUri) {
         previewTargetUri = uri;
         schedulePreview(20);
-      }
-    }),
-    vscode.workspace.onDidChangeConfiguration((event) => {
-      if (!previewPanel) return;
-      if (event.affectsConfiguration('exclXcl.preview.lockedFile')) {
-        void updatePreview();
       }
     }),
   );

@@ -22,6 +22,6 @@ test('manifest registers editor title buttons and shortcuts for all three tools'
   assert.equal(pkg.contributes.configurationDefaults['[xcl]']['editor.semanticHighlighting.enabled'], true);
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'excl' && item.scopes.dictionaryWord));
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'xcl' && item.scopes.dictionaryWord));
-  const lockSetting = pkg.contributes.configuration.properties['exclXcl.preview.lockedFile'];
-  assert.ok(lockSetting && lockSetting.type === 'string', 'preview lock setting exists');
+  assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.lockedFile'], undefined);
+  assert.equal(pkg.version, '0.1.11');
 });
