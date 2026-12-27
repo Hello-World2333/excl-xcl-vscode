@@ -1,0 +1,158 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface IncludeDiagnostic {
+  line: number;
+  col: number;
+  message: string;
+}
+
+function unescapeIncludePath(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    const esc = raw[++i] ?? '';
+    if (esc === 'n') out += '\n';
+    else if (esc === 't') out += '\t';
+    else if (esc === 'r') out += '\r';
+    else if (esc === '"') out += '"';
+    else if (esc === '\\') out += '\\';
+    else if (esc === '0') out += '\0';
+    else if (esc === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 1, i + 5))) {
+      out += String.fromCharCode(parseInt(raw.slice(i + 1, i + 5), 16));
+      i += 4;
+    } else {
+      out += esc;
+    }
+  }
+  return out;
+}
+
+/**
+ * 把 #include "文件" 在词法分析前直接文本展开到指令所在位置。
+ * 扫描时跳过字符串、行注释、块注释；相对路径按当前文件所在目录解析。
+ */
+export function expandIncludes(
+  source: string,
+  filePath: string | null,
+  diagnostics: IncludeDiagnostic[],
+  stack: string[] = [],
+): string {
+  const currentPath = filePath ? path.resolve(filePath) : null;
+  const chain = currentPath ? [...stack, currentPath] : stack;
+  const baseDir = currentPath ? path.dirname(currentPath) : process.cwd();
+  const out: string[] = [];
+  let i = 0;
+  let line = 1;
+  let col = 1;
+
+  const advance = (n = 1) => {
+    for (let k = 0; k < n; k++) {
+      if (source[i] === '\n') {
+        line++;
+        col = 1;
+      } else {
+        col++;
+      }
+      i++;
+    }
+  };
+  const copy = (n: number) => {
+    out.push(source.slice(i, i + n));
+    advance(n);
+  };
+
+  while (i < source.length) {
+    const ch = source[i];
+
+    if (ch === '"') {
+      // 原样复制字符串，避免把字符串里的 #include 当指令。
+      copy(1);
+      while (i < source.length) {
+        const c = source[i];
+        if (c === '\\') {
+          copy(Math.min(2, source.length - i));
+          continue;
+        }
+        if (c === '"') {
+          copy(1);
+          break;
+        }
+        if (c === '\n') break;
+        copy(1);
+      }
+      continue;
+    }
+
+    if (source.startsWith('//', i)) {
+      while (i < source.length && source[i] !== '\n') copy(1);
+      continue;
+    }
+
+    if (source.startsWith('/*', i)) {
+      copy(2);
+      while (i < source.length && !source.startsWith('*/', i)) copy(1);
+      if (source.startsWith('*/', i)) copy(2);
+      continue;
+    }
+
+    if (ch === '#' && /^#include\b/.test(source.slice(i))) {
+      const startLine = line;
+      const startCol = col;
+      let end = source.indexOf('\n', i);
+      if (end < 0) end = source.length;
+      const directive = source.slice(i, end);
+      const rest = directive.slice('#include'.length);
+      const match = /^\s*"((?:\\.|[^"\\])*)"\s*(?:\/\/.*)?$/.exec(rest.replace(/\r$/, ''));
+      if (!match) {
+        diagnostics.push({
+          line: startLine,
+          col: startCol,
+          message: '#include 语法应为 #include "文件"',
+        });
+        advance(end - i);
+        continue;
+      }
+      const includeName = unescapeIncludePath(match[1]);
+      const target = path.isAbsolute(includeName)
+        ? path.resolve(includeName)
+        : path.resolve(baseDir, includeName);
+      if (chain.includes(target)) {
+        diagnostics.push({
+          line: startLine,
+          col: startCol,
+          message: `#include 循环包含：${includeName}`,
+        });
+        advance(end - i);
+        continue;
+      }
+      let includedSource: string | null = null;
+      try {
+        if (fs.statSync(target).isFile()) includedSource = fs.readFileSync(target, 'utf8');
+      } catch {
+        includedSource = null;
+      }
+      if (includedSource === null) {
+        diagnostics.push({
+          line: startLine,
+          col: startCol,
+          message: `#include 文件不存在：${includeName}`,
+        });
+        advance(end - i);
+        continue;
+      }
+      const expanded = expandIncludes(includedSource, target, diagnostics, chain);
+      out.push(expanded);
+      advance(end - i);
+      continue;
+    }
+
+    copy(1);
+  }
+
+  return out.join('');
+}

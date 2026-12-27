@@ -1,0 +1,45 @@
+{
+  "name": "XCL",
+  "scopeName": "source.xcl",
+  "fileTypes": ["xcl"],
+  "patterns": [
+    { "include": "#functions" },
+    { "include": "#modifiers" },
+    { "include": "#numbers" },
+    { "include": "#blank" },
+    { "include": "#punctuation" },
+    { "include": "#words" }
+  ],
+  "repository": {
+    "functions": {
+      "patterns": [
+        { "name": "support.function.builtin.xcl", "match": "(?<![A-Za-z0-9_.])(?:lr|ud|oi|ou|od|ol|or|our|oul|odr|odl|over|shrink|flr|fud|fb|vd|d|t|q|exp|line)(?=\\s*\\()" }
+      ]
+    },
+    "modifiers": {
+      "patterns": [
+        { "name": "storage.modifier.xcl", "match": "(?<![A-Za-z0-9_.])(?:eq|first|second|spaced|tight|tighter|more|less|tiny)(?![A-Za-z0-9_.])" }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.xcl", "match": "(?<![A-Za-z0-9_.])[+-]?\\d+(?:\\.\\d+)?(?![A-Za-z0-9_.])" }
+      ]
+    },
+    "blank": {
+      "patterns": [
+        { "name": "constant.language.blank.xcl", "match": "\\|" }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.xcl", "match": "[()]" }
+      ]
+    },
+    "words": {
+      "patterns": [
+        { "name": "variable.other.word.xcl", "match": "[A-Za-z0-9_.]+" }
+      ]
+    }
+  }
+}

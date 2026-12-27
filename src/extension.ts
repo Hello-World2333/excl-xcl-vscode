@@ -1,0 +1,461 @@
+import * as vscode from 'vscode';
+import * as path from 'node:path';
+import * as fs from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  LanguageClient,
+  LanguageClientOptions,
+  ServerOptions,
+  TransportKind,
+} from 'vscode-languageclient/node';
+import { loadDictionary } from './vendor/xcl/loadDictionary.ts';
+import type { Dictionary } from './vendor/xcl/dictionary.ts';
+import { renderXclSvg } from './renderPreview.ts';
+import { compileExcl } from './vendor/excl/compiler.ts';
+
+const DEFAULT_XWIKI_API = 'https://ipv4.linyun.host:62343/proxy/linyun/xwiki/';
+
+let client: LanguageClient | undefined;
+let extensionUri: vscode.Uri;
+let dictionaryCache: Dictionary | undefined;
+let converterPanel: vscode.WebviewPanel | undefined;
+let searchPanel: vscode.WebviewPanel | undefined;
+let converterTargetUri: string | undefined;
+let searchTargetUri: string | undefined;
+let previewPanel: vscode.WebviewPanel | undefined;
+let previewTargetUri: string | undefined;
+let previewTimer: ReturnType<typeof setTimeout> | undefined;
+
+function getDictionary(): Dictionary {
+  if (!dictionaryCache) {
+    dictionaryCache = loadDictionary(path.join(extensionUri.fsPath, 'dist', 'data', 'words.json'));
+  }
+  return dictionaryCache;
+}
+
+function htmlForWebview(
+  webview: vscode.Webview,
+  mode: 'converter' | 'search' | 'preview',
+  initial: Record<string, unknown>,
+): string {
+  const nonce = randomBytes(16).toString('base64');
+  const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'webview.js')).toString();
+  const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'webview.css')).toString();
+  const initialJson = JSON.stringify(initial).replace(/</g, '\\u003c');
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:;">
+  <link rel="stylesheet" href="${styleUri}">
+  <title>${mode === 'converter' ? 'EXCL/XCL 换算器' : mode === 'preview' ? 'EXCL/XCL 实时预览' : 'XWiki 自造字搜索'}</title>
+</head>
+<body data-mode="${mode}">
+  <div id="app"></div>
+  <script nonce="${nonce}">window.__INITIAL__ = ${initialJson};</script>
+  <script nonce="${nonce}" src="${scriptUri}"></script>
+</body>
+</html>`;
+}
+
+async function insertIntoEditor(targetUri: string | undefined, text: string, replaceSelection: boolean): Promise<void> {
+  if (targetUri) {
+    const editor =
+      vscode.window.visibleTextEditors.find((item) => item.document.uri.toString() === targetUri) ??
+      (vscode.window.activeTextEditor?.document.uri.toString() === targetUri
+        ? vscode.window.activeTextEditor
+        : undefined);
+    if (editor) {
+      const applied = await editor.edit((builder) => {
+        if (replaceSelection && !editor.selection.isEmpty) builder.replace(editor.selection, text);
+        else builder.insert(editor.selection.active, text);
+      });
+      if (applied) {
+        void vscode.window.showTextDocument(editor.document, { viewColumn: editor.viewColumn, preserveFocus: false });
+        return;
+      }
+    }
+  }
+  await vscode.env.clipboard.writeText(text);
+  void vscode.window.showInformationMessage('未找到原编辑器，已将内容复制到剪贴板。');
+}
+
+function normalizeApiBase(raw: string | undefined): string {
+  const base = (raw || DEFAULT_XWIKI_API).trim();
+  return base.endsWith('/') ? base : `${base}/`;
+}
+
+function clampString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function mapSearchItem(item: unknown): Record<string, unknown> | null {
+  if (!item || typeof item !== 'object') return null;
+  const record = item as Record<string, any>;
+  const glyph = record.glyph && typeof record.glyph === 'object' ? record.glyph : {};
+  const definitions = Array.isArray(record.definitions) ? record.definitions : [];
+  const xcl = clampString(glyph.xcl);
+  const preview = xcl
+    ? renderXclSvg(xcl, getDictionary(), {
+        cell: 96,
+        padding: 8,
+        stroke: 'currentColor',
+        background: 'transparent',
+        strokeWidth: 0.068,
+      })
+    : { svg: '', error: '该结果没有 XCL 字形' };
+  const mappedDefinitions = definitions.slice(0, 3).map((definition: any) => ({
+    id: definition?.id,
+    name: clampString(definition?.name),
+    translation: clampString(definition?.translation),
+    body: clampString(definition?.body),
+    author: clampString(definition?.author),
+    source: clampString(definition?.source),
+    tags: Array.isArray(definition?.tags) ? definition.tags.filter((tag: unknown) => typeof tag === 'string') : [],
+  }));
+  return {
+    id: glyph.id ?? record.id ?? null,
+    xcl,
+    kind: clampString(glyph.kind, 'character'),
+    definitionCount: record.definitionCount ?? glyph.definitionCount ?? definitions.length,
+    score: typeof record.score === 'number' ? record.score : 0,
+    reason: clampString(record.reason),
+    community:
+      mappedDefinitions.some((definition: any) => definition.source === 'community') ||
+      glyph.source === 'community',
+    definitions: mappedDefinitions,
+    previewSvg: preview.svg,
+    previewError: preview.error ?? '',
+  };
+}
+
+async function fetchXwikiSearch(request: Record<string, any>): Promise<Record<string, unknown>> {
+  const config = vscode.workspace.getConfiguration('exclXcl');
+  const base = normalizeApiBase(config.get<string>('xwikiApiBaseUrl', DEFAULT_XWIKI_API));
+  const query = clampString(request.query);
+  const mode = request.mode === 'literal' ? 'literal' : 'hybrid';
+  const communityOnly = request.communityOnly === true;
+  const pageSize = communityOnly ? 60 : 36;
+  const params = new URLSearchParams({
+    q: query,
+    mode,
+    kind: 'all',
+    page: '1',
+    pageSize: String(pageSize),
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(`${base}search?${params.toString()}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`XWiki API 返回 ${response.status} ${response.statusText}`);
+    }
+    const payload = (await response.json()) as Record<string, any>;
+    const rawResults = Array.isArray(payload.results)
+      ? payload.results
+      : Array.isArray(payload.items)
+        ? payload.items
+        : [];
+    let items = rawResults.map(mapSearchItem).filter((item): item is Record<string, unknown> => Boolean(item));
+    if (communityOnly) items = items.filter((item) => item.community === true);
+    return {
+      items,
+      total: typeof payload.total === 'number' ? payload.total : items.length,
+      semantic: payload.semantic ?? null,
+      filtered: communityOnly,
+      pageSize,
+      apiBase: base,
+    };
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error('请求 XWiki API 超时（15 秒）');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'preview', getTargetUri: () => string | undefined): void {
+  panel.onDidDispose(() => {
+    if (mode === 'converter') converterPanel = undefined;
+    else if (mode === 'search') searchPanel = undefined;
+    else {
+      previewPanel = undefined;
+      if (previewTimer) {
+        clearTimeout(previewTimer);
+        previewTimer = undefined;
+      }
+    }
+  });
+  panel.webview.onDidReceiveMessage(async (message: Record<string, any>) => {
+    if (!message || typeof message !== 'object') return;
+    try {
+      if (message.type === 'insert' && typeof message.text === 'string') {
+        await insertIntoEditor(getTargetUri(), message.text, message.replaceSelection === true);
+      } else if (message.type === 'copy' && typeof message.text === 'string') {
+        await vscode.env.clipboard.writeText(message.text);
+        void vscode.window.showInformationMessage('已复制到剪贴板。');
+      } else if (mode === 'preview' && (message.type === 'preview.ready' || message.type === 'preview.refresh')) {
+        updatePreview();
+      } else if (message.type === 'xwiki.search') {
+        const requestId = typeof message.requestId === 'number' ? message.requestId : 0;
+        try {
+          const result = await fetchXwikiSearch(message);
+          await panel.webview.postMessage({ type: 'xwiki.results', requestId, ...result });
+        } catch (error) {
+          await panel.webview.postMessage({
+            type: 'xwiki.error',
+            requestId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error));
+    }
+  });
+}
+
+function openConverter(): void {
+  const editor = vscode.window.activeTextEditor;
+  const prefill = editor ? editor.document.getText(editor.selection).trim() : '';
+  converterTargetUri = editor?.document.uri.toString();
+  if (converterPanel) {
+    converterPanel.reveal(vscode.ViewColumn.Beside);
+    void converterPanel.webview.postMessage({ type: 'converter.prefill', text: prefill });
+    return;
+  }
+  const panel = vscode.window.createWebviewPanel(
+    'exclXcl.converter',
+    'EXCL/XCL 换算器',
+    vscode.ViewColumn.Beside,
+    {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'media')],
+    },
+  );
+  converterPanel = panel;
+  panel.webview.html = htmlForWebview(panel.webview, 'converter', { prefill });
+  wirePanel(panel, 'converter', () => converterTargetUri);
+}
+
+function openSearch(): void {
+  const editor = vscode.window.activeTextEditor;
+  const prefill = editor ? editor.document.getText(editor.selection).trim() : '';
+  searchTargetUri = editor?.document.uri.toString();
+  if (searchPanel) {
+    searchPanel.reveal(vscode.ViewColumn.Beside);
+    void searchPanel.webview.postMessage({ type: 'search.prefill', text: prefill });
+    return;
+  }
+  const panel = vscode.window.createWebviewPanel(
+    'exclXcl.searchXwikiGlyphs',
+    'XWiki 自造字搜索',
+    vscode.ViewColumn.Beside,
+    {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'media')],
+    },
+  );
+  searchPanel = panel;
+  panel.webview.html = htmlForWebview(panel.webview, 'search', { prefill });
+  wirePanel(panel, 'search', () => searchTargetUri);
+}
+
+function isPreviewableDocument(document: vscode.TextDocument): boolean {
+  return document.languageId === 'excl' || document.languageId === 'xcl';
+}
+
+function schedulePreview(delay = 120): void {
+  if (!previewPanel) return;
+  if (previewTimer) clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => {
+    previewTimer = undefined;
+    updatePreview();
+  }, delay);
+}
+
+function updatePreview(): void {
+  if (!previewPanel) return;
+  const panel = previewPanel;
+  let document = previewTargetUri
+    ? vscode.workspace.textDocuments.find((item) => item.uri.toString() === previewTargetUri)
+    : undefined;
+  if (!document && vscode.window.activeTextEditor && isPreviewableDocument(vscode.window.activeTextEditor.document)) {
+    document = vscode.window.activeTextEditor.document;
+  }
+  if (!document || !isPreviewableDocument(document)) {
+    void panel.webview.postMessage({
+      type: 'preview.update',
+      payload: {
+        fileName: '',
+        languageId: '',
+        xcl: '',
+        svg: '',
+        renderError: '请先打开 .excl 或 .xcl 文件；预览会自动跟随当前编辑器。',
+        diagnostics: [],
+        prints: [],
+        warnings: [],
+      },
+    });
+    return;
+  }
+
+  const text = document.getText();
+  let xcl = '';
+  let renderError = '';
+  let diagnostics: { severity: string; line: number; col: number; message: string }[] = [];
+  let prints: string[] = [];
+  let warnings: string[] = [];
+
+  if (document.languageId === 'excl') {
+    const config = vscode.workspace.getConfiguration('exclXcl');
+    const disableWarnings = config.get<boolean>('diagnostics.disableWarnings', false);
+    const sourcePath = document.uri.scheme === 'file' ? document.uri.fsPath : undefined;
+    try {
+      const result = compileExcl(text, { sourcePath, disableWarnings });
+      diagnostics = result.diagnostics.map((item) => ({
+        severity: item.severity,
+        line: item.line,
+        col: item.col,
+        message: item.message,
+      }));
+      prints = result.prints;
+      const hasError = result.diagnostics.some((item) => item.severity === 'error');
+      xcl = hasError ? '' : result.xcl;
+      if (hasError) renderError = '编译失败：请先修复下方错误，预览已暂停。';
+    } catch (error) {
+      renderError = error instanceof Error ? error.message : String(error);
+      diagnostics = [{ severity: 'error', line: 1, col: 1, message: renderError }];
+    }
+  } else {
+    xcl = text;
+  }
+
+  let svg = '';
+  if (!renderError) {
+    if (!xcl.trim()) {
+      renderError = document.languageId === 'excl' ? '当前 EXCL 文件没有可预览的 XCL 输出。' : '当前 XCL 文件为空。';
+    } else {
+      const rendered = renderXclSvg(xcl, getDictionary(), {
+        cell: 192,
+        padding: 20,
+        stroke: 'currentColor',
+        background: 'transparent',
+        strokeWidth: 0.068,
+        lineSpacing: 1.5,
+      });
+      svg = rendered.svg;
+      warnings = rendered.warnings;
+      if (rendered.error) renderError = rendered.error;
+    }
+  }
+
+  void panel.webview.postMessage({
+    type: 'preview.update',
+    payload: {
+      fileName: path.basename(document.fileName || document.uri.path),
+      languageId: document.languageId,
+      xcl,
+      svg,
+      renderError,
+      diagnostics,
+      prints,
+      warnings,
+    },
+  });
+}
+
+function openPreview(): void {
+  const editor = vscode.window.activeTextEditor;
+  if (previewPanel) {
+    previewPanel.reveal(vscode.ViewColumn.Beside);
+    if (editor && isPreviewableDocument(editor.document)) {
+      previewTargetUri = editor.document.uri.toString();
+    }
+    updatePreview();
+    return;
+  }
+  previewTargetUri = editor && isPreviewableDocument(editor.document) ? editor.document.uri.toString() : undefined;
+  const panel = vscode.window.createWebviewPanel(
+    'exclXcl.preview',
+    'EXCL/XCL 实时预览',
+    vscode.ViewColumn.Beside,
+    {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'media')],
+    },
+  );
+  previewPanel = panel;
+  panel.webview.html = htmlForWebview(panel.webview, 'preview', {});
+  wirePanel(panel, 'preview', () => previewTargetUri);
+  panel.onDidChangeViewState((event) => {
+    if (event.webviewPanel.visible) updatePreview();
+  });
+}
+
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  extensionUri = context.extensionUri;
+  const serverModule = context.asAbsolutePath(path.join('dist', 'server.js'));
+  const serverOptions: ServerOptions = {
+    run: { module: serverModule, transport: TransportKind.ipc },
+    debug: {
+      module: serverModule,
+      transport: TransportKind.ipc,
+      options: { execArgv: ['--nolazy', '--inspect=6009'] },
+    },
+  };
+  const config = vscode.workspace.getConfiguration('exclXcl');
+  const clientOptions: LanguageClientOptions = {
+    documentSelector: [
+      { scheme: 'file', language: 'excl' },
+      { scheme: 'untitled', language: 'excl' },
+      { scheme: 'file', language: 'xcl' },
+      { scheme: 'untitled', language: 'xcl' },
+    ],
+    synchronize: { configurationSection: 'exclXcl' },
+    initializationOptions: {
+      disableWarnings: config.get<boolean>('diagnostics.disableWarnings', false),
+      diagnosticsEnabled: config.get<boolean>('diagnostics.enable', true),
+    },
+  };
+  client = new LanguageClient('exclXcl', 'EXCL / XCL Language Server', serverOptions, clientOptions);
+  void client.start();
+  context.subscriptions.push(
+    { dispose: () => void client?.stop() },
+    vscode.commands.registerCommand('exclXcl.openConverter', openConverter),
+    vscode.commands.registerCommand('exclXcl.searchXwikiGlyphs', openSearch),
+    vscode.commands.registerCommand('exclXcl.openPreview', openPreview),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (!previewPanel || event.document.uri.toString() !== previewTargetUri) return;
+      if (isPreviewableDocument(event.document)) schedulePreview();
+    }),
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      if (!previewPanel || !editor || !isPreviewableDocument(editor.document)) return;
+      const uri = editor.document.uri.toString();
+      if (uri !== previewTargetUri) {
+        previewTargetUri = uri;
+        schedulePreview(20);
+      }
+    }),
+  );
+  // 保证打包资源存在（提前给出清晰错误，而不是 webview 白屏）
+  const wordsPath = path.join(extensionUri.fsPath, 'dist', 'data', 'words.json');
+  if (!fs.existsSync(wordsPath)) {
+    void vscode.window.showWarningMessage('EXCL/XCL：未找到 dist/data/words.json，请先执行 npm run build。');
+  }
+}
+
+export async function deactivate(): Promise<void> {
+  if (previewTimer) clearTimeout(previewTimer);
+  await client?.stop();
+}

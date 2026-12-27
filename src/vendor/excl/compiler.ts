@@ -1,0 +1,2664 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { lex, type MacroDef, type Token } from './lexer.ts';
+import { expandIncludes, type IncludeDiagnostic } from './include.ts';
+
+/* ================================================================== *
+ * 公共类型
+ * ================================================================== */
+
+export interface Diagnostic {
+  line: number;
+  col: number;
+  severity: 'error' | 'warning';
+  message: string;
+}
+
+export interface CompileOptions {
+  maxCallDepth?: number;
+  maxLoopIterations?: number;
+  maxMacroExpansions?: number;
+  onPrint?: (text: string) => void;
+  /** 当前源文件路径，用于解析 #include 和 require 的相对路径。 */
+  sourcePath?: string;
+  /** 禁用所有 warning 诊断；error 仍照常报告并导致编译失败。 */
+  disableWarnings?: boolean;
+}
+
+export interface OutputItem {
+  kind: 'word' | 'line' | 'blank';
+  text?: string;
+}
+
+export interface CompileResult {
+  xcl: string;
+  diagnostics: Diagnostic[];
+  prints: string[];
+  output: OutputItem[];
+}
+
+export class CompileError extends Error {
+  line?: number;
+  col?: number;
+  constructor(message: string, line?: number, col?: number) {
+    super(message);
+    this.name = 'CompileError';
+    this.line = line;
+    this.col = col;
+  }
+}
+
+/* ================================================================== *
+ * 类型
+ * ================================================================== */
+
+export type PrimitiveName =
+  | 'number'
+  | 'string'
+  | 'word'
+  | 'any'
+  | 'null'
+  | 'bool'
+  | 'void'
+  | 'function'
+  | 'object';
+
+export type TypeNode =
+  | { kind: 'prim'; name: PrimitiveName }
+  | { kind: 'array'; elem: TypeNode; length?: number }
+  | { kind: 'union'; members: TypeNode[] }
+  | { kind: 'alias'; name: string };
+
+const PRIMITIVES = new Set<string>([
+  'number',
+  'string',
+  'word',
+  'any',
+  'null',
+  'bool',
+  'void',
+  'function',
+  'object',
+]);
+
+/* ================================================================== *
+ * 值
+ * ================================================================== */
+
+export type Value =
+  | { kind: 'word'; name: string }
+  | { kind: 'num'; value: number; raw: string; literal: boolean }
+  | { kind: 'str'; value: string }
+  | { kind: 'bool'; value: boolean }
+  | { kind: 'null' }
+  | { kind: 'array'; items: Value[]; elemType: TypeNode; fixedLen?: number }
+  | { kind: 'fn'; params: Param[]; body: Stmt[]; closure: Scope; debugName?: string; sourcePath?: string }
+  | { kind: 'object'; entries: Map<string, Value> }
+  | { kind: 'multi'; items: Value[] };
+
+const NULL_VALUE: Value = { kind: 'null' };
+
+/* ================================================================== *
+ * AST
+ * ================================================================== */
+
+export interface Param {
+  name: string;
+  type: TypeNode;
+  variadic?: boolean;
+  unnamed?: boolean;
+  defaultExpr?: Expr;
+  line: number;
+  col: number;
+}
+
+export type Expr =
+  | { kind: 'num'; raw: string; value: number; line: number; col: number }
+  | { kind: 'str'; value: string; line: number; col: number }
+  | { kind: 'bool'; value: boolean; line: number; col: number }
+  | { kind: 'null'; line: number; col: number }
+  | { kind: 'ident'; name: string; line: number; col: number }
+  | { kind: 'word'; name: string; line: number; col: number }
+  | { kind: 'var'; name: string; line: number; col: number }
+  | { kind: 'array'; elements: Expr[]; line: number; col: number }
+  | {
+      kind: 'object';
+      entries: { key: string; value: Expr; line: number; col: number }[];
+      line: number;
+      col: number;
+    }
+  | { kind: 'call'; callee: Expr; args: Expr[]; line: number; col: number }
+  | { kind: 'index'; target: Expr; index: Expr; line: number; col: number }
+  | { kind: 'fn'; params: Param[]; body: Stmt[]; line: number; col: number }
+  | { kind: 'typedecl'; typeExpr: TypeNode; name: string; line: number; col: number };
+
+export type Stmt =
+  | {
+      kind: 'assign';
+      name: string;
+      op: '=' | ':=' | 'decl';
+      typeAnn?: TypeNode;
+      expr?: Expr;
+      line: number;
+      col: number;
+    }
+  | {
+      kind: 'assignTarget';
+      target: Expr;
+      expr: Expr;
+      line: number;
+      col: number;
+    }
+  | { kind: 'expr'; expr: Expr; line: number; col: number }
+  | { kind: 'topExpr'; expr: Expr; explicit: boolean; line: number; col: number }
+  | { kind: 'word'; name: string; line: number; col: number }
+  | { kind: 'blank'; line: number; col: number }
+  | { kind: 'block'; body: Stmt[]; line: number; col: number };
+
+/* ================================================================== *
+ * 语法分析
+ * ================================================================== */
+
+class Parser {
+  tokens: Token[];
+  macros: Map<string, MacroDef>;
+  i = 0;
+  diagnostics: Diagnostic[];
+  maxMacroExpansions: number;
+  macroExpansions = 0;
+
+  constructor(tokens: Token[], macros: Map<string, MacroDef>, diagnostics: Diagnostic[], maxMacroExpansions: number) {
+    this.tokens = tokens;
+    this.macros = macros;
+    this.diagnostics = diagnostics;
+    this.maxMacroExpansions = maxMacroExpansions;
+  }
+
+  peek(off = 0): Token {
+    return this.tokens[Math.min(this.i + off, this.tokens.length - 1)];
+  }
+
+  next(): Token {
+    const t = this.peek();
+    if (t.type !== 'eof') this.i++;
+    return t;
+  }
+
+  isPunct(v: string, off = 0): boolean {
+    const t = this.peek(off);
+    return t.type === 'punct' && t.value === v;
+  }
+
+  isIdent(v?: string, off = 0): boolean {
+    const t = this.peek(off);
+    return t.type === 'ident' && (v === undefined || t.value === v);
+  }
+
+  isEof(): boolean {
+    return this.peek().type === 'eof';
+  }
+
+  /** 两个记号是否在源码中紧贴（同一行且后一个列号正好等于前一个结束列号）。 */
+  areTokensAdjacent(a: Token, b: Token): boolean {
+    if (a.line !== b.line) return false;
+    const aText = a.raw ?? a.value;
+    return b.col === a.col + aText.length;
+  }
+
+  /** 当前记号是否紧贴下一个记号（无空白）。 */
+  areNextAdjacent(off = 0): boolean {
+    return this.areTokensAdjacent(this.peek(off), this.peek(off + 1));
+  }
+
+  /** 当前记号是否紧跟上一个记号（无空白）；用于区分 `$arr[0]` 与 `f($arr [0])` 两个参数。 */
+  isAdjacentToPrevious(): boolean {
+    const prev = this.tokens[this.i - 1];
+    const cur = this.peek();
+    return prev ? this.areTokensAdjacent(prev, cur) : false;
+  }
+
+  error(message: string, tok: Token = this.peek()): CompileError {
+    return new CompileError(message, tok.line, tok.col);
+  }
+
+  expectPunct(v: string): Token {
+    if (!this.isPunct(v)) {
+      const t = this.peek();
+      throw this.error(`需要 ${JSON.stringify(v)}，得到 ${t.type === 'eof' ? '输入结束' : JSON.stringify(t.value)}`, t);
+    }
+    return this.next();
+  }
+
+  expectIdent(): Token {
+    const t = this.peek();
+    if (t.type !== 'ident') throw this.error(`需要标识符，得到 ${JSON.stringify(t.value)}`, t);
+    return this.next();
+  }
+
+  tokenSig(t: Token): string {
+    return `${t.type}:${t.raw ?? t.value}`;
+  }
+
+  matchMacroAt(def: MacroDef): boolean {
+    if (def.keyTokens.length === 0) return false;
+    for (let k = 0; k < def.keyTokens.length; k++) {
+      const t = this.peek(k);
+      if (t.type === 'eof' || this.tokenSig(t) !== this.tokenSig(def.keyTokens[k])) return false;
+      if (k > 0 && !this.areTokensAdjacent(this.peek(k - 1), t)) return false;
+    }
+    return true;
+  }
+
+  tryExpandTopMacro(): boolean {
+    const tok = this.peek();
+    // 多个宏名可能互为前缀（例如 :、::、:::），取最长匹配。
+    let matched: MacroDef | undefined;
+    for (const def of this.macros.values()) {
+      if (this.matchMacroAt(def) && (!matched || def.keyTokens.length > matched.keyTokens.length)) {
+        matched = def;
+      }
+    }
+    if (!matched) return false;
+    // 赋值/声明位置不展开单记号标识符宏，例如宏名恰好是变量名时仍可 `name=...`。
+    if (
+      matched.keyTokens.length === 1 &&
+      tok.type === 'ident' &&
+      this.areNextAdjacent(0) &&
+      (this.isPunct('=', 1) || this.isPunct(':=', 1) || this.isPunct(':', 1))
+    ) {
+      return false;
+    }
+    this.macroExpansions++;
+    if (this.macroExpansions > this.maxMacroExpansions) {
+      throw this.error(`宏展开次数超过上限 ${this.maxMacroExpansions}，可能存在递归宏`, tok);
+    }
+    let macroCol = tok.col;
+    const replacement = matched.replacement.map((t) => {
+      const expanded = { ...t, line: tok.line, col: macroCol };
+      macroCol += (t.raw ?? t.value).length;
+      return expanded;
+    });
+    this.tokens.splice(this.i, matched.keyTokens.length, ...replacement);
+    return true;
+  }
+
+  parseProgram(): Stmt[] {
+    const stmts: Stmt[] = [];
+    while (!this.isEof()) {
+      const before = this.i;
+      try {
+        while (this.tryExpandTopMacro()) {
+          /* keep expanding */
+        }
+        if (this.isEof()) break;
+        if (this.isPunct(';')) {
+          this.next();
+          continue;
+        }
+        stmts.push(this.parseTopStmt());
+      } catch (e) {
+        const err = e instanceof CompileError ? e : new CompileError(String(e));
+        const errLine = err.line ?? this.peek().line;
+        this.diagnostics.push({
+          line: errLine,
+          col: err.col ?? this.peek().col,
+          severity: 'error',
+          message: err.message,
+        });
+        // 语法错误恢复：跳过出错行剩余记号，避免把同一句话后续的 =、[] 等
+        // 误报成一连串无关错误。下一条语句从后续行继续解析。
+        while (!this.isEof() && this.peek().line <= errLine) this.next();
+        if (this.i === before) this.next();
+      }
+    }
+    return stmts;
+  }
+
+  parseTopStmt(): Stmt {
+    const tok = this.peek();
+
+    if (tok.type === 'ident') {
+      const n1 = this.peek(1);
+      const tightLeft = this.areNextAdjacent(0);
+      if (tightLeft && n1.type === 'punct' && (n1.value === '=' || n1.value === ':=')) {
+        return this.parseSimpleAssign(tok, n1.value === ':=' ? ':=' : '=');
+      }
+      if (tightLeft && n1.type === 'punct' && n1.value === ':') {
+        return this.parseTypedDecl(tok);
+      }
+      if (tightLeft && n1.type === 'punct' && (n1.value === '(' || n1.value === '[')) {
+        return this.parseTopExprStmt(false);
+      }
+      if (tok.value === 'type' && tightLeft && n1.type === 'punct' && n1.value === '<') {
+        const expr = this.parseExpr();
+        return { kind: 'expr', expr, line: tok.line, col: tok.col };
+      }
+      // 顶层裸词：XCL 文字或模板字面量
+      this.next();
+      return { kind: 'word', name: tok.value, line: tok.line, col: tok.col };
+    }
+
+    if (tok.type === 'punct' && tok.value === '|') {
+      this.next();
+      return { kind: 'blank', line: tok.line, col: tok.col };
+    }
+
+    if (tok.type === 'punct' && tok.value === '$') {
+      return this.parseTopExprStmt(true);
+    }
+
+    if (tok.type === 'punct' && tok.value === '{') {
+      this.next();
+      const body = this.parseBlockStmts();
+      this.expectPunct('}');
+      return { kind: 'block', body, line: tok.line, col: tok.col };
+    }
+
+    if (tok.type === 'punct' && tok.value === '-') {
+      this.next();
+      return {
+        kind: 'topExpr',
+        expr: { kind: 'null', line: tok.line, col: tok.col },
+        explicit: true,
+        line: tok.line,
+        col: tok.col,
+      };
+    }
+
+    // 顶层其它表达式（字符串/数字/数组/括号/裸 lambda 调用等）
+    return this.parseTopExprStmt(true);
+  }
+
+  parseTopExprStmt(explicit: boolean): Stmt {
+    const start = this.peek();
+    const expr = this.parseExpr();
+    if (this.isPunct('=') && this.isAdjacentToPrevious()) {
+      const eq = this.next();
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('赋值号 = 两侧必须紧贴', eq);
+      }
+      if (expr.kind !== 'ident' && expr.kind !== 'index') {
+        throw this.error('赋值左侧必须是变量或下标', eq);
+      }
+      const value = this.parseExpr();
+      return { kind: 'assignTarget', target: expr, expr: value, line: expr.line, col: expr.col };
+    }
+    return { kind: 'topExpr', expr, explicit, line: start.line, col: start.col };
+  }
+
+  assertBindingName(tok: Token, what = '变量名'): void {
+    if (tok.value === 'true' || tok.value === 'false') {
+      throw this.error(`true/false 是布尔关键字，不能用作${what}`, tok);
+    }
+  }
+
+  parseSimpleAssign(nameTok: Token, op: '=' | ':='): Stmt {
+    this.assertBindingName(nameTok);
+    this.next(); // name
+    const opTok = this.next(); // = or :=
+    if (!this.isAdjacentToPrevious()) {
+      throw this.error(`赋值号 ${op} 两侧必须紧贴`, opTok);
+    }
+    const expr = this.parseExpr();
+    return {
+      kind: 'assign',
+      name: nameTok.value,
+      op,
+      expr,
+      line: nameTok.line,
+      col: nameTok.col,
+    };
+  }
+
+  parseTypedDecl(nameTok: Token): Stmt {
+    this.assertBindingName(nameTok);
+    this.next(); // name
+    const colonTok = this.expectPunct(':');
+    const typeTok = this.peek();
+    if (!this.areTokensAdjacent(colonTok, typeTok)) {
+      throw this.error('类型标注的 : 两侧必须紧贴（应为 name:Type）', colonTok);
+    }
+    const typeAnn = this.parseType();
+    let expr: Expr | undefined;
+    if (this.isPunct('=')) {
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('类型声明中的 = 两侧必须紧贴', this.peek());
+      }
+      const eq = this.next();
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('类型声明中的 = 两侧必须紧贴', eq);
+      }
+      expr = this.parseExpr();
+    }
+    return {
+      kind: 'assign',
+      name: nameTok.value,
+      op: 'decl',
+      typeAnn,
+      expr,
+      line: nameTok.line,
+      col: nameTok.col,
+    };
+  }
+
+  parseBlockStmts(): Stmt[] {
+    const stmts: Stmt[] = [];
+    while (!this.isEof() && !this.isPunct('}')) {
+      if (this.isPunct(';')) {
+        this.next();
+        continue;
+      }
+      stmts.push(this.parseStmt());
+    }
+    return stmts;
+  }
+
+  parseStmt(): Stmt {
+    const tok = this.peek();
+    if (tok.type === 'punct' && tok.value === '{') {
+      this.next();
+      const body = this.parseBlockStmts();
+      this.expectPunct('}');
+      return { kind: 'block', body, line: tok.line, col: tok.col };
+    }
+
+    if (tok.type === 'ident') {
+      const n1 = this.peek(1);
+      const tightLeft = this.areNextAdjacent(0);
+      if (tightLeft && n1.type === 'punct' && (n1.value === '=' || n1.value === ':=')) {
+        return this.parseSimpleAssign(tok, n1.value === ':=' ? ':=' : '=');
+      }
+      if (tightLeft && n1.type === 'punct' && n1.value === ':') {
+        return this.parseTypedDecl(tok);
+      }
+    }
+
+    const expr = this.parseExpr();
+    if (this.isPunct('=') && this.isAdjacentToPrevious()) {
+      const eq = this.next();
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('赋值号 = 两侧必须紧贴', eq);
+      }
+      if (expr.kind !== 'ident' && expr.kind !== 'index') {
+        throw this.error('赋值左侧必须是变量或下标', eq);
+      }
+      const value = this.parseExpr();
+      return {
+        kind: 'assignTarget',
+        target: expr,
+        expr: value,
+        line: expr.line,
+        col: expr.col,
+      };
+    }
+    return { kind: 'expr', expr, line: tok.line, col: tok.col };
+  }
+
+  parseType(): TypeNode {
+    const first = this.parseTypeAtom();
+    const members: TypeNode[] = [first];
+    while (this.isPunct('|')) {
+      this.next();
+      members.push(this.parseTypeAtom());
+    }
+    if (members.length === 1) return first;
+    return { kind: 'union', members };
+  }
+
+  parseTypeAtom(): TypeNode {
+    let t: TypeNode;
+    if (this.isPunct('(')) {
+      this.next();
+      t = this.parseType();
+      this.expectPunct(')');
+    } else {
+      const tok = this.expectIdent();
+      if (tok.value === 'Array') {
+        if (!this.isPunct('<')) throw this.error('Array 类型缺少泛型参数，应写成 Array<T>（例如 Array<number>）', tok);
+        const lt = this.peek();
+        if (!this.areTokensAdjacent(tok, lt)) {
+          throw this.error('Array<T> 的 < 必须紧贴 Array', lt);
+        }
+        this.next();
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('Array<T> 的泛型参数必须紧贴 <', this.peek());
+        }
+        const elem = this.parseType();
+        if (!this.isPunct('>')) {
+          throw this.error('Array<T> 缺少紧贴类型参数的 >', this.peek());
+        }
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('Array<T> 的 > 必须紧贴类型参数', this.peek());
+        }
+        this.next();
+        t = { kind: 'array', elem };
+      } else if (this.isPunct('<')) {
+        throw this.error(`未知泛型类型：${tok.value}`, tok);
+      } else if (PRIMITIVES.has(tok.value)) {
+        t = { kind: 'prim', name: tok.value as PrimitiveName };
+      } else {
+        t = { kind: 'alias', name: tok.value };
+      }
+    }
+    while (this.isPunct('[')) {
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('类型后缀 [] 或 [N] 必须紧贴类型名', this.peek());
+      }
+      this.next();
+      if (this.isPunct(']')) {
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('类型后缀 [] 的 ] 必须紧贴 [', this.peek());
+        }
+        this.next();
+        t = { kind: 'array', elem: t };
+      } else {
+        const ntok = this.peek();
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('固定数组长度必须紧贴 [', ntok);
+        }
+        this.next();
+        if (ntok.type !== 'number' || !Number.isInteger(ntok.num) || (ntok.num as number) < 0) {
+          throw this.error(`固定数组长度需要非负整数，得到 ${JSON.stringify(ntok.value)}`, ntok);
+        }
+        if (!this.isPunct(']') || !this.isAdjacentToPrevious()) {
+          throw this.error('类型后缀 [N] 的 ] 必须紧贴长度数字', this.peek());
+        }
+        this.next();
+        t = { kind: 'array', elem: t, length: ntok.num as number };
+      }
+    }
+    return t;
+  }
+
+  parseExpr(): Expr {
+    let expr = this.parsePrimary();
+    for (;;) {
+      if (
+        this.isPunct('[') &&
+        this.isAdjacentToPrevious() &&
+        expr.kind !== 'array' &&
+        expr.kind !== 'str' &&
+        expr.kind !== 'num' &&
+        expr.kind !== 'null' &&
+        expr.kind !== 'fn' &&
+        expr.kind !== 'typedecl'
+      ) {
+        const br = this.next();
+        const index = this.parseExpr();
+        this.expectPunct(']');
+        expr = { kind: 'index', target: expr, index, line: br.line, col: br.col };
+        continue;
+      }
+      if (this.isPunct('.')) {
+        if (!this.isAdjacentToPrevious()) break;
+        const dot = this.next();
+        const keyTok = this.peek();
+        if (keyTok.type !== 'ident' || !this.areTokensAdjacent(dot, keyTok)) {
+          throw this.error('成员访问的 . 两侧必须紧贴（应为 obj.key）', dot);
+        }
+        this.next();
+        expr = {
+          kind: 'index',
+          target: expr,
+          index: { kind: 'str', value: keyTok.value, line: keyTok.line, col: keyTok.col },
+          line: dot.line,
+          col: dot.col,
+        };
+        continue;
+      }
+      if (this.isPunct('(') && this.isAdjacentToPrevious()) {
+        const paren = this.next();
+        const args: Expr[] = [];
+        while (!this.isEof() && !this.isPunct(')')) {
+          if (this.isPunct(',')) {
+            this.next();
+            continue;
+          }
+          args.push(this.parseExpr());
+        }
+        this.expectPunct(')');
+        expr = { kind: 'call', callee: expr, args, line: paren.line, col: paren.col };
+        continue;
+      }
+      break;
+    }
+    return expr;
+  }
+
+  parsePrimary(): Expr {
+    const tok = this.peek();
+    if (tok.type === 'number') {
+      this.next();
+      return { kind: 'num', raw: tok.raw ?? tok.value, value: tok.num ?? Number(tok.value), line: tok.line, col: tok.col };
+    }
+    if (tok.type === 'string') {
+      this.next();
+      return { kind: 'str', value: tok.value, line: tok.line, col: tok.col };
+    }
+    if (tok.type === 'ident') {
+      if (tok.value === 'true' || tok.value === 'false') {
+        this.next();
+        return { kind: 'bool', value: tok.value === 'true', line: tok.line, col: tok.col };
+      }
+      if (tok.value === 'fn' && this.isPunct('(', 1) && this.areNextAdjacent(0)) {
+        // `fn(` 既可能是函数字面量，也可能是对名为 fn 的变量/参数的调用。
+        // 先按函数字面量尝试解析；失败则回滚，把它当作普通标识符调用。
+        const save = this.i;
+        try {
+          return this.parseFnExpr();
+        } catch {
+          this.i = save;
+        }
+      }
+      if (tok.value === 'type' && this.isPunct('<', 1) && this.areNextAdjacent(0)) return this.parseTypeDeclExpr();
+      this.next();
+      return { kind: 'ident', name: tok.value, line: tok.line, col: tok.col };
+    }
+    if (tok.type === 'punct') {
+      if (tok.value === '$') {
+        this.next();
+        const nameTok = this.peek();
+        if (
+          (nameTok.type === 'ident' || (nameTok.type === 'punct' && (nameTok.value === '@' || nameTok.value === '?'))) &&
+          !this.areTokensAdjacent(tok, nameTok)
+        ) {
+          throw this.error('$ 后面必须紧贴变量名、@ 或 ?', tok);
+        }
+        if (nameTok.type === 'ident') {
+          if (nameTok.value === 'true' || nameTok.value === 'false') {
+            throw this.error(`true/false 是布尔关键字，不能作为变量名`, nameTok);
+          }
+          this.next();
+          return { kind: 'var', name: nameTok.value, line: tok.line, col: tok.col };
+        }
+        if (nameTok.type === 'punct' && (nameTok.value === '@' || nameTok.value === '?')) {
+          this.next();
+          return { kind: 'var', name: nameTok.value, line: tok.line, col: tok.col };
+        }
+        throw this.error('$ 后面需要紧贴变量名、@ 或 ?', tok);
+      }
+      if (tok.value === '[') {
+        this.next();
+        const elements: Expr[] = [];
+        while (!this.isEof() && !this.isPunct(']')) {
+          if (this.isPunct(',')) {
+            this.next();
+            continue;
+          }
+          elements.push(this.parseExpr());
+        }
+        this.expectPunct(']');
+        return { kind: 'array', elements, line: tok.line, col: tok.col };
+      }
+      if (tok.value === '{') {
+        this.next();
+        const entries: { key: string; value: Expr; line: number; col: number }[] = [];
+        while (!this.isEof() && !this.isPunct('}')) {
+          if (this.isPunct(',') || this.isPunct(';')) {
+            this.next();
+            continue;
+          }
+          const keyTok = this.peek();
+          let key: string;
+          if (keyTok.type === 'ident' || keyTok.type === 'string') {
+            this.next();
+            key = keyTok.value;
+          } else {
+            throw this.error('对象键必须是标识符或字符串', keyTok);
+          }
+          const eqTok = this.peek();
+          if (!(eqTok.type === 'punct' && eqTok.value === '=')) {
+            if (eqTok.type === 'punct' && eqTok.value === ':') {
+              throw this.error('对象字段必须使用 =，不能使用 :（应写成 key=value）', eqTok);
+            }
+            throw this.error('对象字段缺少 =，应写成 key=value', eqTok);
+          }
+          if (!this.areTokensAdjacent(keyTok, eqTok)) {
+            throw this.error('对象字段的 = 两侧必须紧贴（应写成 key=value）', eqTok);
+          }
+          const eq = this.next();
+          if (!this.isAdjacentToPrevious()) {
+            throw this.error('对象字段的 = 两侧必须紧贴（应写成 key=value）', eq);
+          }
+          const value = this.parseExpr();
+          entries.push({ key, value, line: keyTok.line, col: keyTok.col });
+        }
+        this.expectPunct('}');
+        return { kind: 'object', entries, line: tok.line, col: tok.col };
+      }
+      if (tok.value === '(') {
+        this.next();
+        const inner = this.parseExpr();
+        this.expectPunct(')');
+        return inner;
+      }
+      if (tok.value === '-') {
+        this.next();
+        return { kind: 'null', line: tok.line, col: tok.col };
+      }
+      if (tok.value === '|') {
+        this.next();
+        return { kind: 'word', name: '|', line: tok.line, col: tok.col };
+      }
+    }
+    throw this.error(
+      `未预期的记号：${tok.type === 'eof' ? '输入结束' : JSON.stringify(tok.value)}`,
+      tok,
+    );
+  }
+
+  parseFnExpr(): Expr {
+    const start = this.next(); // fn
+    this.expectPunct('(');
+    const params: Param[] = [];
+    while (!this.isEof() && !this.isPunct('{')) {
+      if (this.isPunct(',')) {
+        this.next();
+        continue;
+      }
+      if (this.isPunct('...')) {
+        const dots = this.next();
+        params.push({
+          name: '...',
+          type: { kind: 'prim', name: 'any' },
+          variadic: true,
+          unnamed: true,
+          line: dots.line,
+          col: dots.col,
+        });
+        continue;
+      }
+      // 无名可变参数：type ...
+      if (this.peek().type === 'ident' && !this.isPunct(':', 1)) {
+        const save = this.i;
+        const typeTok = this.peek();
+        const type = this.parseType();
+        if (this.isPunct('...')) {
+          this.next();
+          params.push({
+            name: '...',
+            type,
+            variadic: true,
+            unnamed: true,
+            line: typeTok.line,
+            col: typeTok.col,
+          });
+          continue;
+        }
+        this.i = save;
+      }
+      const nameTok = this.expectIdent();
+      this.assertBindingName(nameTok, '参数名');
+      const colonTok = this.expectPunct(':');
+      if (!this.areTokensAdjacent(nameTok, colonTok) || !this.areTokensAdjacent(colonTok, this.peek())) {
+        throw this.error('参数类型标注的 : 两侧必须紧贴（应为 name:Type）', colonTok);
+      }
+      const type = this.parseType();
+      let variadic = false;
+      if (this.isPunct('...')) {
+        this.next();
+        variadic = true;
+      }
+      let defaultExpr: Expr | undefined;
+      if (this.isPunct('=')) {
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('参数默认值的 = 两侧必须紧贴', this.peek());
+        }
+        const eq = this.next();
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('参数默认值的 = 两侧必须紧贴', eq);
+        }
+        defaultExpr = this.parseExpr();
+      }
+      params.push({
+        name: nameTok.value,
+        type,
+        variadic,
+        defaultExpr,
+        line: nameTok.line,
+        col: nameTok.col,
+      });
+    }
+    this.expectPunct('{');
+    const body = this.parseBlockStmts();
+    this.expectPunct('}');
+    this.expectPunct(')');
+    return { kind: 'fn', params, body, line: start.line, col: start.col };
+  }
+
+  parseTypeDeclExpr(): Expr {
+    const start = this.next(); // type
+    if (!this.isPunct('<') || !this.isAdjacentToPrevious()) {
+      throw this.error('type<...> 的 < 必须紧贴 type', this.peek());
+    }
+    this.next();
+    if (!this.isAdjacentToPrevious()) {
+      throw this.error('类型表达式必须紧贴 <', this.peek());
+    }
+    const typeExpr = this.parseType();
+    if (!this.isPunct('>') || !this.isAdjacentToPrevious()) {
+      throw this.error('type<...> 的 > 必须紧贴类型表达式', this.peek());
+    }
+    this.next();
+    if (!this.isPunct('(') || !this.isAdjacentToPrevious()) {
+      throw this.error('type 声明的 ( 必须紧贴 >', this.peek());
+    }
+    this.next();
+    const nameTok = this.peek();
+    if (nameTok.type !== 'string') throw this.error('type 声明需要字符串类型名', nameTok);
+    if (!this.isAdjacentToPrevious()) {
+      throw this.error('type 声明的类型名必须紧贴 (', nameTok);
+    }
+    this.next();
+    if (!this.isPunct(')') || !this.isAdjacentToPrevious()) {
+      throw this.error('type 声明的 ) 必须紧贴类型名', this.peek());
+    }
+    this.next();
+    return { kind: 'typedecl', typeExpr, name: nameTok.value, line: start.line, col: start.col };
+  }
+}
+
+/* ================================================================== *
+ * 作用域
+ * ================================================================== */
+
+interface Binding {
+  value: Value;
+  type: TypeNode;
+}
+
+class Scope {
+  vars = new Map<string, Binding>();
+  parent: Scope | null;
+  constructor(parent: Scope | null = null) {
+    this.parent = parent;
+  }
+  lookup(name: string): Binding | undefined {
+    let s: Scope | null = this;
+    while (s) {
+      const b = s.vars.get(name);
+      if (b) return b;
+      s = s.parent;
+    }
+    return undefined;
+  }
+  declare(name: string, value: Value, type: TypeNode): void {
+    this.vars.set(name, { value, type });
+  }
+  assign(name: string, value: Value, type: TypeNode): void {
+    let s: Scope | null = this;
+    while (s) {
+      if (s.vars.has(name)) {
+        s.vars.set(name, { value, type });
+        return;
+      }
+      s = s.parent;
+    }
+    this.declare(name, value, type);
+  }
+}
+
+class ReturnSignal {
+  values: Value[];
+  constructor(values: Value[]) {
+    this.values = values;
+  }
+}
+
+/* ================================================================== *
+ * XCL 内置结构
+ * ================================================================== */
+
+const BIN_OPS = new Set([
+  'lr',
+  'ud',
+  'oi',
+  'ou',
+  'od',
+  'ol',
+  'or',
+  'our',
+  'oul',
+  'odr',
+  'odl',
+  'over',
+]);
+const UN_OPS = new Set(['d', 'vd', 't', 'q', 'shrink', 'flr', 'fud', 'fb']);
+
+const SPLIT_MODIFIERS = ['eq', 'first', 'second', 'spaced', 'tight', 'tighter'];
+const INNER_MODIFIERS = ['more', 'less', 'tiny'];
+
+function modifiersForXcl(fn: string): string[] {
+  if (fn === 'lr' || fn === 'ud') return SPLIT_MODIFIERS;
+  if (BIN_OPS.has(fn)) return fn === 'over' ? [] : INNER_MODIFIERS;
+  return [];
+}
+
+const BUILTINS = new Set([
+  'add',
+  'sub',
+  'mul',
+  'div',
+  'mod',
+  'abs',
+  'floor',
+  'ceil',
+  'round',
+  'lt',
+  'gt',
+  'le',
+  'ge',
+  'eq',
+  'ne',
+  'not',
+  'and',
+  'or',
+  'xor',
+  'nand',
+  'nor',
+  'xnor',
+  'toBool',
+  'toWord',
+  'join',
+  'pack',
+  'slice',
+  'indexOf',
+  'contains',
+  'push',
+  'range',
+  'has',
+  'get',
+  'set',
+  'del',
+  'keys',
+  'values',
+  'merge',
+  'split',
+  'replace',
+  'upper',
+  'lower',
+  'trim',
+  'toString',
+  'unpack',
+  'getLength',
+  'getKeys',
+  'typeof',
+  'require',
+  'print',
+  'error',
+  'return',
+  'if',
+  'while',
+  'try',
+  'line',
+  'exp',
+  ...BIN_OPS,
+  ...UN_OPS,
+]);
+
+/* ================================================================== *
+ * 编译器/解释器
+ * ================================================================== */
+
+export class Compiler {
+  diagnostics: Diagnostic[] = [];
+  aliases = new Map<string, TypeNode>();
+  prints: string[] = [];
+  output: OutputItem[] = [];
+  outputGroups: OutputItem[][] = [[]];
+  currentGroupLine: number | null = null;
+  options: Required<Omit<CompileOptions, 'sourcePath'>> & { sourcePath?: string };
+  callDepth = 0;
+  currentFile: string | null = null;
+  moduleReturnValue: Value = NULL_VALUE;
+  moduleCache: Map<string, Value>;
+  loadingModules: Set<string>;
+  disableWarnings: boolean;
+
+  constructor(
+    options: CompileOptions = {},
+    moduleState?: { cache: Map<string, Value>; loading: Set<string> },
+  ) {
+    this.options = {
+      maxCallDepth: options.maxCallDepth ?? 200,
+      maxLoopIterations: options.maxLoopIterations ?? 1_000_000,
+      maxMacroExpansions: options.maxMacroExpansions ?? 2000,
+      onPrint: options.onPrint ?? (() => {}),
+      sourcePath: options.sourcePath,
+      disableWarnings: options.disableWarnings === true,
+    };
+    this.currentFile = options.sourcePath ? path.resolve(options.sourcePath) : null;
+    this.moduleCache = moduleState?.cache ?? new Map();
+    this.loadingModules = moduleState?.loading ?? new Set();
+    this.disableWarnings = options.disableWarnings === true;
+  }
+
+  compile(source: string): CompileResult {
+    this.moduleReturnValue = NULL_VALUE;
+    const includeDiagnostics: IncludeDiagnostic[] = [];
+    const expanded = expandIncludes(source, this.currentFile, includeDiagnostics);
+    for (const d of includeDiagnostics) {
+      this.diagnostics.push({ line: d.line, col: d.col, severity: 'error', message: d.message });
+    }
+    const lexed = lex(expanded);
+    for (const d of lexed.diagnostics) {
+      this.diagnostics.push({ line: d.line, col: d.col, severity: 'error', message: d.message });
+    }
+    const parser = new Parser(lexed.tokens, lexed.macros, this.diagnostics, this.options.maxMacroExpansions);
+    const program = parser.parseProgram();
+    const globalScope = new Scope(null);
+    this.callDepth = 0;
+    this.outputGroups = [[]];
+    this.currentGroupLine = null;
+    for (const stmt of program) {
+      const groupBefore = this.outputGroups[this.outputGroups.length - 1].length;
+      try {
+        this.executeTopStmt(stmt, globalScope);
+      } catch (e) {
+        if (e instanceof ReturnSignal) {
+          this.moduleReturnValue = this.collapseValues(e.values);
+          break;
+        }
+        const err = this.toCompileError(e, stmt.line, stmt.col);
+        this.addDiagnostic(err.message, err.line ?? stmt.line, err.col ?? stmt.col);
+      }
+      const currentGroup = this.outputGroups[this.outputGroups.length - 1];
+      if (currentGroup.length > groupBefore) {
+        if (this.currentGroupLine !== null && stmt.line !== this.currentGroupLine) {
+          const added = currentGroup.splice(groupBefore);
+          this.outputGroups.push(added);
+        }
+        this.currentGroupLine = stmt.line;
+      }
+    }
+    const diagnostics = this.diagnostics.slice().sort((a, b) => a.line - b.line || a.col - b.col);
+    const failed = diagnostics.some((d) => d.severity === 'error');
+    return {
+      // 原子化失败：只要存在 error 级诊断，整个编译失败，不返回部分 XCL 或部分输出；warning 不阻断。
+      xcl: failed ? '' : this.formatOutput(),
+      diagnostics,
+      prints: this.prints.slice(),
+      output: failed ? [] : this.output.slice(),
+    };
+  }
+
+  addDiagnostic(message: string, line: number, col: number, severity: 'error' | 'warning' = 'error'): void {
+    this.diagnostics.push({ line, col, severity, message });
+  }
+
+  addWarning(message: string, line: number, col: number): void {
+    if (this.disableWarnings) return;
+    this.addDiagnostic(message, line, col, 'warning');
+  }
+
+  toCompileError(e: unknown, line: number, col: number): CompileError {
+    if (e instanceof CompileError) {
+      if (e.line === undefined) e.line = line;
+      if (e.col === undefined) e.col = col;
+      return e;
+    }
+    return new CompileError(e instanceof Error ? e.message : String(e), line, col);
+  }
+
+  fail(message: string, node?: { line?: number; col?: number }): never {
+    throw new CompileError(message, node?.line, node?.col);
+  }
+
+  /* ---------------- 类型工具 ---------------- */
+
+  resolveType(t: TypeNode, seen: Set<string> = new Set()): TypeNode {
+    if (t.kind === 'alias') {
+      if (seen.has(t.name)) this.fail(`类型别名成环：${t.name}`);
+      const target = this.aliases.get(t.name);
+      if (!target) this.fail(`未定义的类型：${t.name}`);
+      seen.add(t.name);
+      return this.resolveType(target, seen);
+    }
+    if (t.kind === 'array') {
+      return { ...t, elem: this.resolveType(t.elem, seen) };
+    }
+    if (t.kind === 'union') {
+      return { ...t, members: t.members.map((m) => this.resolveType(m, new Set(seen))) };
+    }
+    return t;
+  }
+
+  displayType(t: TypeNode, seen: Set<string> = new Set()): string {
+    if (t.kind === 'alias') {
+      if (this.aliases.has(t.name) && !seen.has(t.name)) {
+        seen.add(t.name);
+        return this.displayType(this.aliases.get(t.name)!, seen);
+      }
+      return t.name;
+    }
+    if (t.kind === 'prim') return t.name;
+    if (t.kind === 'union') {
+      return t.members.map((m) => this.displayType(m, new Set(seen))).join('|');
+    }
+    const inner = this.displayType(t.elem, seen);
+    const wrapped = this.isUnionType(t.elem) ? `(${inner})` : inner;
+    return t.length === undefined ? `${wrapped}[]` : `${wrapped}[${t.length}]`;
+  }
+
+  isUnionType(t: TypeNode, seen: Set<string> = new Set()): boolean {
+    if (t.kind === 'union') return true;
+    if (t.kind === 'alias' && this.aliases.has(t.name) && !seen.has(t.name)) {
+      seen.add(t.name);
+      return this.isUnionType(this.aliases.get(t.name)!, seen);
+    }
+    return false;
+  }
+
+  isAssignable(from: TypeNode, to: TypeNode): boolean {
+    let f: TypeNode;
+    let t: TypeNode;
+    try {
+      f = this.resolveType(from);
+      t = this.resolveType(to);
+    } catch {
+      return false;
+    }
+    if (t.kind === 'prim' && t.name === 'any') return true;
+    if (f.kind === 'prim' && f.name === 'any') return true;
+    if (t.kind === 'prim' && t.name === 'void') return true;
+    if (f.kind === 'union') return f.members.every((m) => this.isAssignable(m, t));
+    if (t.kind === 'union') return t.members.some((m) => this.isAssignable(f, m));
+    if (f.kind === 'prim' && t.kind === 'prim') return f.name === t.name;
+    if (f.kind === 'array' && t.kind === 'array') {
+      if (t.length !== undefined) {
+        if (f.length === undefined || f.length !== t.length) return false;
+      }
+      return this.isAssignable(f.elem, t.elem);
+    }
+    return false;
+  }
+
+  valueType(v: Value): TypeNode {
+    switch (v.kind) {
+      case 'word':
+        return { kind: 'prim', name: 'word' };
+      case 'num':
+        return { kind: 'prim', name: 'number' };
+      case 'str':
+        return { kind: 'prim', name: 'string' };
+      case 'bool':
+        return { kind: 'prim', name: 'bool' };
+      case 'null':
+        return { kind: 'prim', name: 'null' };
+      case 'fn':
+        return { kind: 'prim', name: 'function' };
+      case 'object':
+        return { kind: 'prim', name: 'object' };
+      case 'multi':
+        return { kind: 'prim', name: 'any' };
+      case 'array':
+        return { kind: 'array', elem: v.elemType, length: v.fixedLen };
+    }
+  }
+
+  checkValue(v: Value, expected: TypeNode | undefined, node?: { line?: number; col?: number }, context = ''): Value {
+    if (!expected || v.kind === 'multi') {
+      if (!expected) return v;
+      // multi 作为整体检查时按数组处理
+    }
+    const tv = this.valueType(v);
+    if (!this.isAssignable(tv, expected)) {
+      const suffix = context ? `（${context}）` : '';
+      this.fail(
+        `不能将类型 ${this.displayType(tv)} 赋值给 ${this.displayType(expected)}${suffix}`,
+        node,
+      );
+    }
+    return v;
+  }
+
+  /** 数字字面量在需要 word 的上下文里按其 XCL 词形转换为词。 */
+  numLiteralToWord(raw: string, node?: { line?: number; col?: number }): Value {
+    const canon = raw.replace(/^\+/, '').replace(/e-(\d+)$/i, 'en$1');
+    if (/^[0-6]$/.test(canon) || /^[0-6]e[n]?[0-9]+$/i.test(canon)) {
+      return { kind: 'word', name: canon };
+    }
+    this.fail(`数字字面量 ${raw} 不是有效的 XCL 词`, node);
+  }
+
+  coerceLiteral(v: Value, expected: TypeNode | undefined, node?: { line?: number; col?: number }): Value {
+    if (!expected) return v;
+    let t: TypeNode;
+    try {
+      t = this.resolveType(expected);
+    } catch {
+      return v;
+    }
+    if (t.kind === 'prim' && t.name === 'word' && v.kind === 'num' && v.literal) {
+      return this.numLiteralToWord(v.raw, node);
+    }
+    return v;
+  }
+
+  /* ---------------- 执行 ---------------- */
+
+  executeTopStmt(stmt: Stmt, scope: Scope): void {
+    switch (stmt.kind) {
+      case 'word':
+        if (scope.lookup(stmt.name)) {
+          this.addWarning(
+            `变量 ${stmt.name} 已定义；顶层裸写 ${stmt.name} 会作为 XCL 文字输出，引用变量请写 $${stmt.name}（是否漏写了 $？若本意就是输出文字可忽略）`,
+            stmt.line,
+            stmt.col,
+          );
+        }
+        this.pushOutput({ kind: 'word', text: stmt.name });
+        return;
+      case 'blank':
+        this.pushOutput({ kind: 'blank', text: '|' });
+        return;
+      case 'topExpr': {
+        if (stmt.explicit) {
+          const v = this.evalExpr(stmt.expr, scope, undefined);
+          for (const item of this.expandValueForEmit(v)) this.emitValue(item, stmt);
+        } else if (stmt.expr.kind === 'call') {
+          const values = this.evalCallRaw(stmt.expr, scope, undefined);
+          for (const v of values) {
+            if (v.kind === 'null') continue;
+            if (v.kind === 'multi') {
+              for (const item of v.items) this.emitValue(item, stmt);
+            } else {
+              this.emitValue(v, stmt);
+            }
+          }
+        } else if (stmt.expr.kind === 'typedecl') {
+          this.evalExpr(stmt.expr, scope, undefined);
+        } else {
+          const v = this.evalExpr(stmt.expr, scope, undefined);
+          this.emitValue(v, stmt);
+        }
+        return;
+      }
+      case 'expr':
+        this.evalExpr(stmt.expr, scope, undefined);
+        return;
+      case 'assign':
+        this.executeAssign(stmt, scope);
+        return;
+      case 'assignTarget':
+        this.executeAssignTarget(stmt, scope);
+        return;
+      case 'block': {
+        const child = new Scope(scope);
+        this.executeStmts(stmt.body, child);
+        return;
+      }
+    }
+  }
+
+  executeStmts(stmts: Stmt[], scope: Scope): void {
+    for (const stmt of stmts) {
+      switch (stmt.kind) {
+        case 'assign':
+          this.executeAssign(stmt, scope);
+          break;
+        case 'assignTarget':
+          this.executeAssignTarget(stmt, scope);
+          break;
+        case 'expr':
+          this.evalExpr(stmt.expr, scope, undefined);
+          break;
+        case 'block': {
+          const child = new Scope(scope);
+          this.executeStmts(stmt.body, child);
+          break;
+        }
+        case 'word':
+        case 'blank':
+        case 'topExpr':
+          this.fail('模板输出语句只能出现在顶层', stmt);
+      }
+    }
+  }
+
+  executeAssign(stmt: Extract<Stmt, { kind: 'assign' }>, scope: Scope): void {
+    if (stmt.op === 'decl') {
+      const typeAnn = stmt.typeAnn!;
+      // 提前验证类型别名存在
+      const resolved = this.resolveType(typeAnn);
+      let value: Value = NULL_VALUE;
+      if (stmt.expr) {
+        value = this.evalExpr(stmt.expr, scope, typeAnn);
+        value = this.coerceLiteral(value, typeAnn, stmt);
+        this.checkValue(value, typeAnn, stmt, `变量 ${stmt.name}`);
+      } else if (!(resolved.kind === 'prim' && (resolved.name === 'any' || resolved.name === 'null'))) {
+        this.checkValue(value, typeAnn, stmt, `变量 ${stmt.name}`);
+      }
+      scope.declare(stmt.name, value, typeAnn);
+      return;
+    }
+    if (stmt.op === ':=') {
+      const value = this.evalExpr(stmt.expr!, scope, undefined);
+      scope.declare(stmt.name, value, this.valueType(value));
+      return;
+    }
+    // '=' 更新最近作用域里的同名变量；不存在则在当前作用域声明
+    const existing = scope.lookup(stmt.name);
+    if (existing) {
+      let value = this.evalExpr(stmt.expr!, scope, existing.type);
+      value = this.coerceLiteral(value, existing.type, stmt);
+      this.checkValue(value, existing.type, stmt, `变量 ${stmt.name}`);
+      scope.assign(stmt.name, value, existing.type);
+    } else {
+      const value = this.evalExpr(stmt.expr!, scope, undefined);
+      scope.declare(stmt.name, value, this.valueType(value));
+    }
+  }
+
+  executeAssignTarget(stmt: Extract<Stmt, { kind: 'assignTarget' }>, scope: Scope): void {
+    const target = stmt.target;
+    if (target.kind === 'ident') {
+      // 这里的 ident 等价于对变量的赋值
+      const existing = scope.lookup(target.name);
+      if (existing) {
+        let value = this.evalExpr(stmt.expr, scope, existing.type);
+        value = this.coerceLiteral(value, existing.type, stmt);
+        this.checkValue(value, existing.type, stmt, `变量 ${target.name}`);
+        scope.assign(target.name, value, existing.type);
+      } else {
+        const value = this.evalExpr(stmt.expr, scope, undefined);
+        scope.declare(target.name, value, this.valueType(value));
+      }
+      return;
+    }
+    if (target.kind !== 'index') {
+      this.fail('赋值左侧必须是变量或下标', stmt);
+    }
+    const container = this.evalExpr(target.target, scope, undefined);
+    if (container.kind === 'object') {
+      const keyVal = this.evalExpr(target.index, scope, undefined);
+      const key = this.toObjectKey(keyVal, target.index);
+      const value = this.evalExpr(stmt.expr, scope, undefined);
+      container.entries.set(key, value);
+      return;
+    }
+    if (container.kind !== 'array') {
+      this.fail(`不能对类型 ${this.displayType(this.valueType(container))} 使用下标赋值`, target);
+    }
+    const idxVal = this.evalExpr(target.index, scope, undefined);
+    const idx = this.toIndex(idxVal, target.index);
+    if (typeof idx === 'string') {
+      this.fail('数组下标必须是数字', target.index);
+    }
+    let value = this.evalExpr(stmt.expr, scope, container.elemType);
+    value = this.coerceLiteral(value, container.elemType, stmt);
+    this.checkValue(value, container.elemType, stmt, '数组元素');
+    if (idx < 0) this.fail('数组下标不能为负数', target.index);
+    if (idx > container.items.length) {
+      this.fail(`数组下标越界：${idx} > 长度 ${container.items.length}`, target.index);
+    }
+    if (idx === container.items.length) container.items.push(value);
+    else container.items[idx] = value;
+  }
+
+  /* ---------------- 表达式求值 ---------------- */
+
+  evalExpr(expr: Expr, scope: Scope, expected: TypeNode | undefined): Value {
+    let value: Value;
+    switch (expr.kind) {
+      case 'num': {
+        // 需要 word 时按 XCL 词形保留（如 6 / 1e1）
+        if (expected) {
+          let t: TypeNode | null = null;
+          try {
+            t = this.resolveType(expected);
+          } catch {
+            t = null;
+          }
+          if (t && t.kind === 'prim' && t.name === 'word') {
+            value = this.numLiteralToWord(expr.raw, expr);
+            break;
+          }
+        }
+        value = { kind: 'num', value: expr.value, raw: expr.raw, literal: true };
+        break;
+      }
+      case 'str':
+        value = { kind: 'str', value: expr.value };
+        break;
+      case 'bool':
+        value = { kind: 'bool', value: expr.value };
+        break;
+      case 'null':
+        value = NULL_VALUE;
+        break;
+      case 'word':
+        value = { kind: 'word', name: expr.name };
+        break;
+      case 'ident': {
+        const binding = scope.lookup(expr.name);
+        if (binding) {
+          value = binding.value;
+        } else {
+          value = { kind: 'word', name: expr.name };
+        }
+        break;
+      }
+      case 'var': {
+        const binding = scope.lookup(expr.name);
+        if (!binding) this.fail(`未定义的变量：${expr.name}`, expr);
+        value = binding.value;
+        break;
+      }
+      case 'array': {
+        const expArray = expected ? this.tryResolve(expected) : null;
+        if (expArray && expArray.kind === 'array') {
+          const elemType = expArray.elem;
+          const items: Value[] = [];
+          for (const el of expr.elements) {
+            let v = this.evalExpr(el, scope, elemType);
+            v = this.coerceLiteral(v, elemType, el);
+            this.checkValue(v, elemType, el, '数组元素');
+            items.push(v);
+          }
+          if (expArray.length !== undefined && items.length !== expArray.length) {
+            this.fail(`数组长度应为 ${expArray.length}，得到 ${items.length}`, expr);
+          }
+          value = {
+            kind: 'array',
+            items,
+            elemType,
+            fixedLen: expArray.length,
+          };
+        } else {
+          const items: Value[] = [];
+          for (const el of expr.elements) items.push(this.evalExpr(el, scope, undefined));
+          let elemType: TypeNode = { kind: 'prim', name: 'any' };
+          if (items.length > 0) {
+            const firstType = this.valueType(items[0]);
+            if (items.every((it) => this.isAssignable(this.valueType(it), firstType))) {
+              elemType = firstType;
+            }
+          }
+          value = { kind: 'array', items, elemType };
+        }
+        break;
+      }
+      case 'object': {
+        const entries = new Map<string, Value>();
+        for (const entry of expr.entries) {
+          entries.set(entry.key, this.evalExpr(entry.value, scope, undefined));
+        }
+        value = { kind: 'object', entries };
+        break;
+      }
+      case 'index': {
+        const target = this.evalExpr(expr.target, scope, undefined);
+        const index = this.evalExpr(expr.index, scope, undefined);
+        if (target.kind === 'array') {
+          if (index.kind === 'array') {
+            // 实验性标准：暂不把数组当作多键下标，返回 null（避免意外扩散成多值语义）
+            value = NULL_VALUE;
+          } else {
+            const idx = this.toIndex(index, expr.index);
+            value = this.getAtIndex(target, idx);
+          }
+        } else if (target.kind === 'str') {
+          if (index.kind === 'array') {
+            value = NULL_VALUE;
+          } else {
+            const idx = this.toIndex(index, expr.index);
+            value = this.getStringAtIndex(target, idx);
+          }
+        } else if (target.kind === 'object') {
+          if (index.kind === 'array') {
+            value = NULL_VALUE;
+          } else {
+            const key = this.toObjectKey(index, expr.index);
+            value = target.entries.has(key) ? target.entries.get(key)! : NULL_VALUE;
+          }
+        } else {
+          this.fail(`类型 ${this.displayType(this.valueType(target))} 不支持下标访问`, expr);
+        }
+        break;
+      }
+      case 'call': {
+        const raw = this.evalCallRaw(expr, scope, expected);
+        value = this.collapseValues(raw);
+        break;
+      }
+      case 'fn':
+        value = {
+          kind: 'fn',
+          params: expr.params,
+          body: expr.body,
+          closure: scope,
+          sourcePath: this.currentFile ?? undefined,
+        };
+        break;
+      case 'typedecl':
+        this.aliases.set(expr.name, expr.typeExpr);
+        value = NULL_VALUE;
+        break;
+    }
+
+    if (expr.kind === 'call' || expr.kind === 'index' || expr.kind === 'ident' || expr.kind === 'var') {
+      value = this.coerceLiteral(value, expected, expr);
+    }
+    if (expected && value.kind !== 'multi') {
+      this.checkValue(value, expected, expr);
+    }
+    return value;
+  }
+
+  tryResolve(t: TypeNode): TypeNode | null {
+    try {
+      return this.resolveType(t);
+    } catch {
+      return null;
+    }
+  }
+
+  collapseValues(values: Value[]): Value {
+    if (values.length === 0) return NULL_VALUE;
+    if (values.length === 1) return values[0];
+    let elemType: TypeNode = { kind: 'prim', name: 'any' };
+    if (values.every((v) => this.isAssignable(this.valueType(v), this.valueType(values[0])))) {
+      elemType = this.valueType(values[0]);
+    }
+    return { kind: 'array', items: values, elemType };
+  }
+
+  toIndex(v: Value, node?: { line?: number; col?: number }): number | string {
+    if (v.kind === 'num') {
+      if (!Number.isInteger(v.value)) this.fail(`下标必须是整数，得到 ${v.value}`, node);
+      return v.value;
+    }
+    if (v.kind === 'str') {
+      const n = Number(v.value);
+      if (Number.isInteger(n)) return n;
+    }
+    if (v.kind === 'word') {
+      const n = Number(v.name);
+      if (Number.isInteger(n)) return n;
+    }
+    this.fail(`下标类型错误：需要 number，得到 ${this.displayType(this.valueType(v))}`, node);
+  }
+
+  toObjectKey(v: Value, node?: { line?: number; col?: number }): string {
+    if (v.kind === 'str') return v.value;
+    if (v.kind === 'word') return v.name;
+    if (v.kind === 'num') {
+      if (Number.isInteger(v.value)) return String(v.value);
+      this.fail(`对象键需要 string、word 或整数，得到 ${v.value}`, node);
+    }
+    this.fail(`对象键需要 string、word 或整数，得到类型 ${this.displayType(this.valueType(v))}`, node);
+  }
+
+  getAtIndex(arr: Extract<Value, { kind: 'array' }>, idx: number | string): Value {
+    if (typeof idx !== 'number') return NULL_VALUE;
+    if (idx < 0 || idx >= arr.items.length) return NULL_VALUE;
+    return arr.items[idx];
+  }
+
+  getStringAtIndex(s: Extract<Value, { kind: 'str' }>, idx: number | string): Value {
+    if (typeof idx !== 'number') return NULL_VALUE;
+    const chars = [...s.value];
+    if (idx < 0 || idx >= chars.length) return NULL_VALUE;
+    return { kind: 'str', value: chars[idx] };
+  }
+
+  /* ---------------- 函数调用 ---------------- */
+
+  evalCallRaw(call: Extract<Expr, { kind: 'call' }>, scope: Scope, expected: TypeNode | undefined): Value[] {
+    // 确定被调用者
+    if (call.callee.kind === 'ident') {
+      const name = call.callee.name;
+      const binding = scope.lookup(name);
+      if (binding) {
+        if (binding.value.kind !== 'fn') {
+          this.fail(`类型 ${this.displayType(this.valueType(binding.value))} 不可调用`, call);
+        }
+        return this.callUserFunctionWithHints(binding.value, call, scope);
+      }
+      if (BUILTINS.has(name)) {
+        return this.evalBuiltinRaw(name, call, scope, expected);
+      }
+      // 特殊：fn(...) 已由 parser 作为 callee 节点处理，不会走到这里
+      this.fail(`未定义的函数：${name}`, call);
+    }
+    const calleeValue = this.evalExpr(call.callee, scope, undefined);
+    if (calleeValue.kind !== 'fn') {
+      this.fail(`类型 ${this.displayType(this.valueType(calleeValue))} 不可调用`, call);
+    }
+    return this.callUserFunctionWithHints(calleeValue, call, scope);
+  }
+
+  callUserFunctionWithHints(fn: Extract<Value, { kind: 'fn' }>, call: Extract<Expr, { kind: 'call' }>, scope: Scope): Value[] {
+    const params = fn.params;
+    let variadicIndex = -1;
+    for (let i = 0; i < params.length; i++) {
+      if (params[i].variadic) {
+        variadicIndex = i;
+        break;
+      }
+    }
+    const fixedCount = variadicIndex >= 0 ? variadicIndex : params.length;
+    if (call.args.length < fixedCount) {
+      // 允许缺少有默认值的参数
+      for (let i = call.args.length; i < fixedCount; i++) {
+        if (!params[i].defaultExpr) {
+          this.fail(
+            `函数调用缺少第 ${i + 1} 个参数 ${params[i].name}（需要 ${fixedCount} 个，得到 ${call.args.length} 个）`,
+            call,
+          );
+        }
+      }
+    }
+    if (variadicIndex < 0 && call.args.length > params.length) {
+      this.fail(`函数调用参数过多：需要 ${params.length} 个，得到 ${call.args.length} 个`, call);
+    }
+    const values: Value[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      let paramType: TypeNode | undefined;
+      if (variadicIndex >= 0 && i >= variadicIndex) {
+        paramType = params[variadicIndex].type;
+      } else if (i < params.length) {
+        paramType = params[i].type;
+      }
+      let v = this.evalExpr(call.args[i], scope, paramType);
+      v = this.coerceLiteral(v, paramType, call.args[i]);
+      values.push(v);
+    }
+    return this.callFunction(fn, values, call);
+  }
+
+  callFunction(fn: Extract<Value, { kind: 'fn' }>, argValues: Value[], callSite?: { line?: number; col?: number }): Value[] {
+    this.callDepth++;
+    if (this.callDepth > this.options.maxCallDepth) {
+      this.callDepth--;
+      this.fail(`递归调用深度超过上限 ${this.options.maxCallDepth}，可能存在无限递归`, callSite);
+    }
+    const prevFile = this.currentFile;
+    if (fn.sourcePath !== undefined) this.currentFile = fn.sourcePath;
+    try {
+      const frame = new Scope(fn.closure);
+      let variadicParam: Param | undefined;
+      const fixedParams: Param[] = [];
+      for (const p of fn.params) {
+        if (p.variadic) variadicParam = p;
+        else fixedParams.push(p);
+      }
+
+      let argIndex = 0;
+      for (const p of fixedParams) {
+        let val: Value;
+        if (argIndex < argValues.length) {
+          val = argValues[argIndex++];
+          val = this.coerceLiteral(val, p.type, p);
+          this.checkValue(val, p.type, p, `参数 ${p.name}`);
+        } else if (p.defaultExpr) {
+          val = this.evalExpr(p.defaultExpr, frame, p.type);
+          val = this.coerceLiteral(val, p.type, p);
+          this.checkValue(val, p.type, p, `参数 ${p.name}`);
+        } else {
+          this.fail(`函数调用缺少参数 ${p.name}`, callSite);
+        }
+        frame.declare(p.name, val, p.type);
+      }
+
+      const restValues: Value[] = [];
+      if (variadicParam) {
+        for (; argIndex < argValues.length; argIndex++) {
+          let val = argValues[argIndex];
+          val = this.coerceLiteral(val, variadicParam.type, variadicParam);
+          this.checkValue(val, variadicParam.type, variadicParam, '可变参数');
+          restValues.push(val);
+        }
+        const restArray: Value = {
+          kind: 'array',
+          items: restValues,
+          elemType: variadicParam.type,
+        };
+        if (!variadicParam.unnamed && variadicParam.name !== '...') {
+          frame.declare(variadicParam.name, restArray, {
+            kind: 'array',
+            elem: variadicParam.type,
+          });
+        }
+        frame.declare('?', restArray, { kind: 'array', elem: variadicParam.type });
+      } else {
+        frame.declare('?', { kind: 'array', items: [], elemType: { kind: 'prim', name: 'any' } }, {
+          kind: 'array',
+          elem: { kind: 'prim', name: 'any' },
+        });
+      }
+
+      const allArgs: Value = {
+        kind: 'array',
+        items: argValues.slice(),
+        elemType: { kind: 'prim', name: 'any' },
+      };
+      frame.declare('@', allArgs, { kind: 'array', elem: { kind: 'prim', name: 'any' } });
+
+      try {
+        const body = fn.body;
+        if (body.length > 0 && body[body.length - 1].kind === 'expr') {
+          if (body.length > 1) this.executeStmts(body.slice(0, -1), frame);
+          const last = body[body.length - 1] as Extract<Stmt, { kind: 'expr' }>;
+          const v = this.evalExpr(last.expr, frame, undefined);
+          return [v];
+        }
+        this.executeStmts(body, frame);
+      } catch (e) {
+        if (e instanceof ReturnSignal) return e.values;
+        throw e;
+      }
+      return [];
+    } finally {
+      this.callDepth--;
+      this.currentFile = prevFile;
+    }
+  }
+
+  callThunk(fn: Value, args: Value[], callSite?: { line?: number; col?: number }): Value[] {
+    if (fn.kind !== 'fn') {
+      this.fail(`需要函数值，得到类型 ${this.displayType(this.valueType(fn))}`, callSite);
+    }
+    return this.callFunction(fn, args, callSite);
+  }
+
+  evalBuiltinRaw(
+    name: string,
+    call: Extract<Expr, { kind: 'call' }>,
+    scope: Scope,
+    expected: TypeNode | undefined,
+  ): Value[] {
+    const args = call.args;
+    const line = call.line;
+    const col = call.col;
+    const argcError = (min: number, max = min) => {
+      if (args.length < min || args.length > max) {
+        const want = min === max ? String(min) : `${min}~${max}`;
+        this.fail(`${name} 需要 ${want} 个参数，得到 ${args.length} 个`, call);
+      }
+    };
+    const ev = (i: number, exp?: TypeNode): Value => this.evalExpr(args[i], scope, exp);
+    const evAll = (exp?: TypeNode): Value[] => args.map((a) => this.evalExpr(a, scope, exp));
+    const numValue = (n: number): Value => ({ kind: 'num', value: n, raw: String(n), literal: false });
+    const needNum = (v: Value, what: string, node?: { line?: number; col?: number }): number => {
+      if (v.kind !== 'num') {
+        this.fail(`${name} 需要 number（${what}），得到类型 ${this.displayType(this.valueType(v))}`, node);
+      }
+      return v.value;
+    };
+    const needInt = (v: Value, what: string, node?: { line?: number; col?: number }): number => {
+      const n = needNum(v, what, node);
+      if (!Number.isInteger(n)) this.fail(`${name} 需要整数（${what}），得到 ${n}`, node);
+      return n;
+    };
+    const needStr = (v: Value, what: string, node?: { line?: number; col?: number }): string => {
+      if (v.kind !== 'str') {
+        this.fail(`${name} 需要 string（${what}），得到类型 ${this.displayType(this.valueType(v))}`, node);
+      }
+      return v.value;
+    };
+
+    if (name === 'return') {
+      const values: Value[] = [];
+      for (const a of args) {
+        const v = this.evalExpr(a, scope, undefined);
+        if (v.kind === 'multi') values.push(...v.items);
+        else values.push(v);
+      }
+      throw new ReturnSignal(values);
+    }
+
+    if (name === 'error') {
+      argcError(1, 1);
+      const v = ev(0);
+      throw new CompileError(this.formatValue(v), line, col);
+    }
+
+    if (name === 'print') {
+      const values = evAll(undefined);
+      const text = values.map((v) => this.formatValue(v)).join(' ');
+      this.prints.push(text);
+      this.options.onPrint(text);
+      return [NULL_VALUE];
+    }
+
+    if (name === 'sub' || name === 'mul' || name === 'div' || name === 'mod') {
+      argcError(2, 2);
+      const a = needNum(ev(0), '第 1 个参数', args[0]);
+      const b = needNum(ev(1), '第 2 个参数', args[1]);
+      if ((name === 'div' || name === 'mod') && b === 0) {
+        this.fail(`${name} 的除数不能为 0`, call);
+      }
+      const result =
+        name === 'sub' ? a - b : name === 'mul' ? a * b : name === 'div' ? a / b : a % b;
+      return [numValue(result)];
+    }
+
+    if (name === 'abs' || name === 'floor' || name === 'ceil' || name === 'round') {
+      argcError(1, 1);
+      const a = needNum(ev(0), '参数', args[0]);
+      const result =
+        name === 'abs' ? Math.abs(a) : name === 'floor' ? Math.floor(a) : name === 'ceil' ? Math.ceil(a) : Math.round(a);
+      return [numValue(result)];
+    }
+
+    if (name === 'gt' || name === 'le' || name === 'ge') {
+      argcError(2, 2);
+      const a = needNum(ev(0), '第 1 个参数', args[0]);
+      const b = needNum(ev(1), '第 2 个参数', args[1]);
+      return [{ kind: 'bool', value: name === 'gt' ? a > b : name === 'le' ? a <= b : a >= b }];
+    }
+
+    if (name === 'ne') {
+      argcError(2, 2);
+      return [{ kind: 'bool', value: !this.deepEqual(ev(0), ev(1)) }];
+    }
+
+    if (name === 'not') {
+      argcError(1, 1);
+      return [{ kind: 'bool', value: !this.truthy(ev(0)) }];
+    }
+
+    if (name === 'and') {
+      argcError(1, 9999);
+      for (const a of args) {
+        if (!this.truthy(this.evalExpr(a, scope, undefined))) return [{ kind: 'bool', value: false }];
+      }
+      return [{ kind: 'bool', value: true }];
+    }
+
+    if (name === 'or') {
+      argcError(1, 9999);
+      for (const a of args) {
+        if (this.truthy(this.evalExpr(a, scope, undefined))) return [{ kind: 'bool', value: true }];
+      }
+      return [{ kind: 'bool', value: false }];
+    }
+
+    if (name === 'xor' || name === 'xnor') {
+      argcError(1, 9999);
+      let parity = false;
+      for (const a of args) {
+        if (this.truthy(this.evalExpr(a, scope, undefined))) parity = !parity;
+      }
+      return [{ kind: 'bool', value: name === 'xor' ? parity : !parity }];
+    }
+
+    if (name === 'nand') {
+      argcError(1, 9999);
+      for (const a of args) {
+        if (!this.truthy(this.evalExpr(a, scope, undefined))) return [{ kind: 'bool', value: true }];
+      }
+      return [{ kind: 'bool', value: false }];
+    }
+
+    if (name === 'nor') {
+      argcError(1, 9999);
+      for (const a of args) {
+        if (this.truthy(this.evalExpr(a, scope, undefined))) return [{ kind: 'bool', value: false }];
+      }
+      return [{ kind: 'bool', value: true }];
+    }
+
+    if (name === 'toBool') {
+      argcError(1, 1);
+      return [{ kind: 'bool', value: this.truthy(ev(0)) }];
+    }
+
+    if (name === 'toWord') {
+      argcError(1, 1);
+      const v = ev(0);
+      if (v.kind === 'word') return [v];
+      if (v.kind === 'num') {
+        return [this.numLiteralToWord(v.literal ? v.raw : String(v.value), args[0])];
+      }
+      if (v.kind === 'str') {
+        if (v.value.length === 0 || /\s/.test(v.value)) {
+          this.fail('word 不能把空字符串或包含空白的字符串转换为 XCL 词', args[0]);
+        }
+        return [{ kind: 'word', name: v.value }];
+      }
+      this.fail(
+        `word 需要 word、number 或 string，得到类型 ${this.displayType(this.valueType(v))}`,
+        args[0],
+      );
+    }
+
+    if (name === 'pack' || name === 'join') {
+      argcError(name === 'pack' ? 0 : 1, 9999);
+      const expArray = expected ? this.tryResolve(expected) : null;
+      const expElem =
+        expArray && expArray.kind === 'array' ? expArray.elem : undefined;
+      const items: Value[] = [];
+      let elemType: TypeNode = expElem ?? { kind: 'prim', name: 'any' };
+      const inferredTypes: TypeNode[] = [];
+      for (const a of args) {
+        let v = this.evalExpr(a, scope, undefined);
+        if (v.kind === 'array') {
+          for (const item of v.items) {
+            let iv = item;
+            if (expElem) {
+              iv = this.coerceLiteral(iv, expElem, a);
+              this.checkValue(iv, expElem, a, `${name} 元素`);
+            }
+            items.push(iv);
+            inferredTypes.push(this.valueType(iv));
+          }
+        } else {
+          if (expElem) {
+            v = this.coerceLiteral(v, expElem, a);
+            this.checkValue(v, expElem, a, `${name} 元素`);
+          }
+          items.push(v);
+          inferredTypes.push(this.valueType(v));
+        }
+      }
+      if (!expElem && inferredTypes.length > 0) {
+        const first = inferredTypes[0];
+        if (inferredTypes.every((t) => this.isAssignable(t, first) && this.isAssignable(first, t))) {
+          elemType = first;
+        }
+      }
+      return [{ kind: 'array', items, elemType }];
+    }
+
+    if (name === 'slice') {
+      argcError(2, 3);
+      const target = ev(0);
+      const start = needInt(ev(1), '起点', args[1]);
+      const end = args.length >= 3 ? needInt(ev(2), '终点', args[2]) : undefined;
+      if (target.kind === 'array') {
+        const len = target.items.length;
+        const norm = (i: number) => (i < 0 ? Math.max(len + i, 0) : Math.min(i, len));
+        const s = norm(start);
+        const e = end === undefined ? len : norm(end);
+        const items = s < e ? target.items.slice(s, e) : [];
+        return [{ kind: 'array', items, elemType: target.elemType }];
+      }
+      if (target.kind === 'str') {
+        const chars = [...target.value];
+        const len = chars.length;
+        const norm = (i: number) => (i < 0 ? Math.max(len + i, 0) : Math.min(i, len));
+        const s = norm(start);
+        const e = end === undefined ? len : norm(end);
+        return [{ kind: 'str', value: s < e ? chars.slice(s, e).join('') : '' }];
+      }
+      this.fail(`slice 需要数组或字符串，得到类型 ${this.displayType(this.valueType(target))}`, call);
+    }
+
+    if (name === 'indexOf') {
+      argcError(2, 2);
+      const target = ev(0);
+      const needle = ev(1);
+      if (target.kind === 'array') {
+        const index = target.items.findIndex((it) => this.deepEqual(it, needle));
+        return [numValue(index)];
+      }
+      if (target.kind === 'str') {
+        const sub = needStr(needle, '查找内容', args[1]);
+        const chars = [...target.value];
+        const subChars = [...sub];
+        if (subChars.length === 0) return [numValue(0)];
+        let found = -1;
+        for (let i = 0; i + subChars.length <= chars.length; i++) {
+          let ok = true;
+          for (let j = 0; j < subChars.length; j++) {
+            if (chars[i + j] !== subChars[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            found = i;
+            break;
+          }
+        }
+        return [numValue(found)];
+      }
+      this.fail(`indexOf 需要数组或字符串，得到类型 ${this.displayType(this.valueType(target))}`, call);
+    }
+
+    if (name === 'contains') {
+      argcError(2, 2);
+      const target = ev(0);
+      const needle = ev(1);
+      if (target.kind === 'array') {
+        return [{ kind: 'bool', value: target.items.some((it) => this.deepEqual(it, needle)) }];
+      }
+      if (target.kind === 'str') {
+        const sub = needStr(needle, '查找内容', args[1]);
+        return [{ kind: 'bool', value: target.value.includes(sub) }];
+      }
+      if (target.kind === 'object') {
+        const key = this.toObjectKey(needle, args[1]);
+        return [{ kind: 'bool', value: target.entries.has(key) }];
+      }
+      this.fail(`contains 需要数组、字符串或对象，得到类型 ${this.displayType(this.valueType(target))}`, call);
+    }
+
+    if (name === 'push') {
+      argcError(1, 9999);
+      const target = ev(0);
+      if (target.kind !== 'array') {
+        this.fail(`push 需要数组，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
+      }
+      for (let i = 1; i < args.length; i++) {
+        let v = this.evalExpr(args[i], scope, target.elemType);
+        v = this.coerceLiteral(v, target.elemType, args[i]);
+        this.checkValue(v, target.elemType, args[i], '数组元素');
+        target.items.push(v);
+      }
+      return [target];
+    }
+
+    if (name === 'range') {
+      argcError(1, 3);
+      const start = needInt(ev(0), '起点', args[0]);
+      const begin = args.length >= 2 ? start : 0;
+      const stop = args.length >= 2 ? needInt(ev(1), '终点', args[1]) : start;
+      const step = args.length >= 3 ? needInt(ev(2), '步长', args[2]) : 1;
+      if (step === 0) this.fail('range 的步长不能为 0', args[2] ?? call);
+      const items: Value[] = [];
+      const limit = this.options.maxLoopIterations;
+      for (let cur = begin; step > 0 ? cur < stop : cur > stop; cur += step) {
+        if (items.length >= limit) this.fail(`range 结果数量超过上限 ${limit}`, call);
+        items.push(numValue(cur));
+      }
+      return [{ kind: 'array', items, elemType: { kind: 'prim', name: 'number' } }];
+    }
+
+    if (name === 'has') {
+      argcError(2, 2);
+      const target = ev(0);
+      const keyVal = ev(1);
+      if (target.kind === 'object') {
+        const key = this.toObjectKey(keyVal, args[1]);
+        return [{ kind: 'bool', value: target.entries.has(key) }];
+      }
+      if (target.kind === 'array') {
+        if (keyVal.kind === 'array') return [{ kind: 'bool', value: false }];
+        const idx = this.toIndex(keyVal, args[1]);
+        return [{ kind: 'bool', value: typeof idx === 'number' && idx >= 0 && idx < target.items.length }];
+      }
+      this.fail(`has 需要对象或数组，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
+    }
+
+    if (name === 'get') {
+      argcError(2, 3);
+      const target = ev(0);
+      const keyVal = ev(1);
+      const fallback = args.length >= 3 ? ev(2) : NULL_VALUE;
+      if (target.kind === 'object') {
+        const key = this.toObjectKey(keyVal, args[1]);
+        return [target.entries.has(key) ? target.entries.get(key)! : fallback];
+      }
+      if (target.kind === 'array') {
+        if (keyVal.kind === 'array') return [fallback];
+        const idx = this.toIndex(keyVal, args[1]);
+        if (typeof idx !== 'number' || idx < 0 || idx >= target.items.length) return [fallback];
+        return [target.items[idx]];
+      }
+      if (target.kind === 'str') {
+        if (keyVal.kind === 'array') return [fallback];
+        const idx = this.toIndex(keyVal, args[1]);
+        if (typeof idx !== 'number' || idx < 0 || idx >= [...target.value].length) return [fallback];
+        return [{ kind: 'str', value: [...target.value][idx] }];
+      }
+      this.fail(`get 需要对象、数组或字符串，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
+    }
+
+    if (name === 'set') {
+      argcError(3, 3);
+      const target = ev(0);
+      const keyVal = ev(1);
+      if (target.kind === 'object') {
+        const key = this.toObjectKey(keyVal, args[1]);
+        const value = ev(2);
+        target.entries.set(key, value);
+        return [target];
+      }
+      if (target.kind === 'array') {
+        if (keyVal.kind === 'array') this.fail('数组下标必须是数字', args[1]);
+        const idx = this.toIndex(keyVal, args[1]);
+        if (typeof idx !== 'number') this.fail('数组下标必须是数字', args[1]);
+        let value = this.evalExpr(args[2], scope, target.elemType);
+        value = this.coerceLiteral(value, target.elemType, args[2]);
+        this.checkValue(value, target.elemType, args[2], '数组元素');
+        if (idx < 0) this.fail('数组下标不能为负数', args[1]);
+        if (idx > target.items.length) {
+          this.fail(`数组下标越界：${idx} > 长度 ${target.items.length}`, args[1]);
+        }
+        if (idx === target.items.length) target.items.push(value);
+        else target.items[idx] = value;
+        return [target];
+      }
+      this.fail(`set 需要对象或数组，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
+    }
+
+    if (name === 'del') {
+      argcError(2, 2);
+      const target = ev(0);
+      const keyVal = ev(1);
+      if (target.kind === 'object') {
+        const key = this.toObjectKey(keyVal, args[1]);
+        return [{ kind: 'bool', value: target.entries.delete(key) }];
+      }
+      if (target.kind === 'array') {
+        if (keyVal.kind === 'array') return [{ kind: 'bool', value: false }];
+        const idx = this.toIndex(keyVal, args[1]);
+        if (typeof idx !== 'number' || idx < 0 || idx >= target.items.length) {
+          return [{ kind: 'bool', value: false }];
+        }
+        target.items.splice(idx, 1);
+        return [{ kind: 'bool', value: true }];
+      }
+      this.fail(`del 需要对象或数组，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
+    }
+
+    if (name === 'keys') {
+      argcError(1, 1);
+      const target = ev(0);
+      if (target.kind === 'object') {
+        return [{
+          kind: 'array',
+          items: [...target.entries.keys()].map((k) => ({ kind: 'str', value: k })),
+          elemType: { kind: 'prim', name: 'string' },
+        }];
+      }
+      if (target.kind === 'array') {
+        return [{
+          kind: 'array',
+          items: target.items.map((_, i) => numValue(i)),
+          elemType: { kind: 'prim', name: 'number' },
+        }];
+      }
+      this.fail(`keys 需要对象或数组，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
+    }
+
+    if (name === 'values') {
+      argcError(1, 1);
+      const target = ev(0);
+      if (target.kind === 'object') {
+        return [{ kind: 'array', items: [...target.entries.values()], elemType: { kind: 'prim', name: 'any' } }];
+      }
+      if (target.kind === 'array') {
+        return [{ kind: 'array', items: target.items.slice(), elemType: target.elemType }];
+      }
+      this.fail(`values 需要对象或数组，得到类型 ${this.displayType(this.valueType(target))}`, args[0]);
+    }
+
+    if (name === 'merge') {
+      argcError(2, 9999);
+      const entries = new Map<string, Value>();
+      for (let i = 0; i < args.length; i++) {
+        const v = ev(i);
+        if (v.kind !== 'object') {
+          this.fail(`merge 需要对象，得到类型 ${this.displayType(this.valueType(v))}`, args[i]);
+        }
+        for (const [k, val] of v.entries) entries.set(k, val);
+      }
+      return [{ kind: 'object', entries }];
+    }
+
+    if (name === 'split') {
+      argcError(2, 2);
+      const text = needStr(ev(0), '第 1 个参数', args[0]);
+      const sep = needStr(ev(1), '分隔符', args[1]);
+      const parts = sep === '' ? [...text] : text.split(sep);
+      return [{
+        kind: 'array',
+        items: parts.map((part) => ({ kind: 'str', value: part })),
+        elemType: { kind: 'prim', name: 'string' },
+      }];
+    }
+
+    if (name === 'replace') {
+      argcError(3, 3);
+      const text = needStr(ev(0), '第 1 个参数', args[0]);
+      const from = needStr(ev(1), '被替换内容', args[1]);
+      const to = needStr(ev(2), '替换内容', args[2]);
+      const index = text.indexOf(from);
+      const result = index < 0 ? text : text.slice(0, index) + to + text.slice(index + from.length);
+      return [{ kind: 'str', value: result }];
+    }
+
+    if (name === 'upper' || name === 'lower' || name === 'trim') {
+      argcError(1, 1);
+      const text = needStr(ev(0), '参数', args[0]);
+      return [{
+        kind: 'str',
+        value: name === 'upper' ? text.toUpperCase() : name === 'lower' ? text.toLowerCase() : text.trim(),
+      }];
+    }
+
+    if (name === 'toString') {
+      argcError(1, 1);
+      return [{ kind: 'str', value: this.formatValue(ev(0)) }];
+    }
+
+    if (name === 'unpack') {
+      argcError(1, 1);
+      const v = ev(0);
+      if (v.kind === 'array') return [{ kind: 'multi', items: v.items.slice() }];
+      if (v.kind === 'multi') return [v];
+      this.fail(`unpack 需要数组，得到类型 ${this.displayType(this.valueType(v))}`, call);
+    }
+
+    if (name === 'add') {
+      argcError(2, 2);
+      const a = ev(0);
+      const b = ev(1);
+      if (a.kind === 'num' && b.kind === 'num') {
+        return [{ kind: 'num', value: a.value + b.value, raw: String(a.value + b.value), literal: false }];
+      }
+      if (a.kind === 'str' && b.kind === 'str') {
+        return [{ kind: 'str', value: a.value + b.value }];
+      }
+      this.fail(
+        `add 需要两个 number 或两个 string，得到 ${this.displayType(this.valueType(a))} 和 ${this.displayType(this.valueType(b))}`,
+        call,
+      );
+    }
+
+    if (name === 'lt') {
+      argcError(2, 2);
+      const a = ev(0);
+      const b = ev(1);
+      if (a.kind !== 'num' || b.kind !== 'num') {
+        this.fail(
+          `lt 需要两个 number，得到 ${this.displayType(this.valueType(a))} 和 ${this.displayType(this.valueType(b))}`,
+          call,
+        );
+      }
+      return [{ kind: 'bool', value: a.value < b.value }];
+    }
+
+    if (name === 'eq') {
+      argcError(2, 2);
+      const a = ev(0);
+      const b = ev(1);
+      return [{ kind: 'bool', value: this.deepEqual(a, b) }];
+    }
+
+    if (name === 'getLength') {
+      argcError(1, 1);
+      const v = ev(0);
+      if (v.kind === 'array') return [{ kind: 'num', value: v.items.length, raw: String(v.items.length), literal: false }];
+      if (v.kind === 'str') {
+        const n = [...v.value].length;
+        return [{ kind: 'num', value: n, raw: String(n), literal: false }];
+      }
+      if (v.kind === 'object') {
+        const n = v.entries.size;
+        return [{ kind: 'num', value: n, raw: String(n), literal: false }];
+      }
+      this.fail(`getLength 需要数组、字符串或对象，得到 ${this.displayType(this.valueType(v))}`, call);
+    }
+
+    if (name === 'getKeys') {
+      argcError(1, 1);
+      const v = ev(0);
+      if (v.kind === 'array') {
+        return [
+          {
+            kind: 'array',
+            items: v.items.map((_, i) => ({ kind: 'num', value: i, raw: String(i), literal: false })),
+            elemType: { kind: 'prim', name: 'number' },
+          },
+        ];
+      }
+      if (v.kind === 'object') {
+        return [
+          {
+            kind: 'array',
+            items: [...v.entries.keys()].map((k) => ({ kind: 'str', value: k })),
+            elemType: { kind: 'prim', name: 'string' },
+          },
+        ];
+      }
+      this.fail(`getKeys 需要数组或对象，得到 ${this.displayType(this.valueType(v))}`, call);
+    }
+
+    if (name === 'typeof') {
+      argcError(1, 1);
+      const v = ev(0);
+      return [{ kind: 'str', value: this.typeofValue(v) }];
+    }
+
+    if (name === 'require') {
+      argcError(1, 1);
+      const pathVal = ev(0);
+      if (pathVal.kind !== 'str') {
+        this.fail(`require 需要 string 路径，得到类型 ${this.displayType(this.valueType(pathVal))}`, args[0]);
+      }
+      const spec = pathVal.value;
+      const baseDir = this.currentFile ? path.dirname(this.currentFile) : process.cwd();
+      const resolved = path.isAbsolute(spec) ? path.resolve(spec) : path.resolve(baseDir, spec);
+      if (this.loadingModules.has(resolved)) {
+        this.fail(`require 循环依赖：${spec}`, call);
+      }
+      if (this.moduleCache.has(resolved)) {
+        return [this.moduleCache.get(resolved)!];
+      }
+      let moduleSource: string | null = null;
+      try {
+        if (fs.statSync(resolved).isFile()) moduleSource = fs.readFileSync(resolved, 'utf8');
+      } catch {
+        moduleSource = null;
+      }
+      if (moduleSource === null) {
+        this.fail(`require 文件不存在：${spec}`, call);
+      }
+      this.loadingModules.add(resolved);
+      try {
+        const sub = new Compiler(
+          {
+            maxCallDepth: this.options.maxCallDepth,
+            maxLoopIterations: this.options.maxLoopIterations,
+            maxMacroExpansions: this.options.maxMacroExpansions,
+            sourcePath: resolved,
+            disableWarnings: this.disableWarnings,
+          },
+          { cache: this.moduleCache, loading: this.loadingModules },
+        );
+        const result = sub.compile(moduleSource);
+        const subErrors = result.diagnostics.filter((d) => d.severity === 'error');
+        if (subErrors.length > 0) {
+          const first = subErrors[0];
+          this.fail(`require 加载模块失败：${spec}（第 ${first.line} 行：${first.message}）`, call);
+        }
+        for (const d of result.diagnostics) {
+          if (d.severity === 'warning') {
+            this.addWarning(`模块 ${spec} 第 ${d.line} 行：${d.message}`, call.line, call.col);
+          }
+        }
+        for (const text of sub.prints) {
+          this.prints.push(text);
+          this.options.onPrint(text);
+        }
+        const value = sub.moduleReturnValue;
+        this.moduleCache.set(resolved, value);
+        return [value];
+      } finally {
+        this.loadingModules.delete(resolved);
+      }
+    }
+
+    if (name === 'if') {
+      argcError(2, 3);
+      const cond = ev(0);
+      if (this.truthy(cond)) {
+        const fnVal = ev(1);
+        return this.callThunk(fnVal, [], call);
+      }
+      if (args.length >= 3) {
+        const fnVal = ev(2);
+        return this.callThunk(fnVal, [], call);
+      }
+      return [NULL_VALUE];
+    }
+
+    if (name === 'while') {
+      argcError(2, 2);
+      const condFn = ev(0);
+      const bodyFn = ev(1);
+      if (condFn.kind !== 'fn') this.fail('while 的第 1 个参数需要函数', call);
+      if (bodyFn.kind !== 'fn') this.fail('while 的第 2 个参数需要函数', call);
+      let iterations = 0;
+      while (true) {
+        const condRaw = this.callThunk(condFn, [], call);
+        const condVal = this.collapseValues(condRaw);
+        if (!this.truthy(condVal)) break;
+        iterations++;
+        if (iterations > this.options.maxLoopIterations) {
+          this.fail(`while 循环次数超过上限 ${this.options.maxLoopIterations}`, call);
+        }
+        this.callThunk(bodyFn, [], call);
+      }
+      return [NULL_VALUE];
+    }
+
+    if (name === 'try') {
+      argcError(2, 2);
+      const bodyFn = ev(0);
+      const handlerFn = ev(1);
+      try {
+        return this.callThunk(bodyFn, [], call);
+      } catch (e) {
+        if (e instanceof CompileError) {
+          const msg = e.message;
+          return this.callThunk(handlerFn, [{ kind: 'str', value: msg }], call);
+        }
+        throw e;
+      }
+    }
+
+    if (name === 'line') {
+      argcError(0, 0);
+      return [{ kind: 'word', name: 'newline' }];
+    }
+
+    if (name === 'exp') {
+      argcError(2, 2);
+      const base = ev(0);
+      const powerVal = ev(1);
+      const atom = this.operandToXcl(base, call);
+      if (powerVal.kind !== 'num') {
+        this.fail(`exp 的第 2 个参数需要数字，得到 ${this.displayType(this.valueType(powerVal))}`, call);
+      }
+      const power = Math.trunc(powerVal.value);
+      const sign = power >= 0 ? '+' : '';
+      return [{ kind: 'word', name: `exp(${atom} ${sign}${power})` }];
+    }
+
+    if (BIN_OPS.has(name)) {
+      argcError(2, 3);
+      const a = this.operandToXcl(ev(0), call);
+      const b = this.operandToXcl(ev(1), call);
+      let mod = '';
+      if (args.length === 3) {
+        const m = ev(2);
+        if (m.kind !== 'word') this.fail('XCL 修饰符需要 word', args[2]);
+        const allowed = modifiersForXcl(name);
+        if (!allowed.includes(m.name)) {
+          this.fail(`未知修饰符：${m.name}；可用：${allowed.join(' / ') || '无'}`, args[2]);
+        }
+        mod = ` ${m.name}`;
+      }
+      return [{ kind: 'word', name: `${name}(${a} ${b}${mod})` }];
+    }
+
+    if (UN_OPS.has(name)) {
+      argcError(1, 1);
+      const a = this.operandToXcl(ev(0), call);
+      return [{ kind: 'word', name: `${name}(${a})` }];
+    }
+
+    this.fail(`未实现的内置函数：${name}`, call);
+  }
+
+  operandToXcl(v: Value, node?: { line?: number; col?: number }): string {
+    if (v.kind === 'word') {
+      if (v.name === 'newline') this.fail('newline 只能出现在顶层词流中，不能作为字形参数', node);
+      return v.name;
+    }
+    if (v.kind === 'num' && v.literal) {
+      const w = this.numLiteralToWord(v.raw, node);
+      return w.kind === 'word' ? w.name : v.raw;
+    }
+    this.fail(
+      `XCL 结构函数需要 word 参数，得到类型 ${this.displayType(this.valueType(v))}`,
+      node,
+    );
+  }
+
+  truthy(v: Value): boolean {
+    if (v.kind === 'bool') return v.value;
+    if (v.kind === 'null') return false;
+    if (v.kind === 'num') return v.value !== 0;
+    if (v.kind === 'str') return v.value.length > 0;
+    if (v.kind === 'array') return v.items.length > 0;
+    if (v.kind === 'object') return v.entries.size > 0;
+    return true;
+  }
+
+  deepEqual(a: Value, b: Value): boolean {
+    if (a.kind !== b.kind) {
+      if (a.kind === 'num' && b.kind === 'num') return a.value === b.value;
+      return false;
+    }
+    switch (a.kind) {
+      case 'word':
+        return a.name === (b as typeof a).name;
+      case 'num':
+        return a.value === (b as typeof a).value;
+      case 'str':
+        return a.value === (b as typeof a).value;
+      case 'bool':
+        return a.value === (b as typeof a).value;
+      case 'null':
+        return true;
+      case 'array': {
+        const bb = b as typeof a;
+        if (a.items.length !== bb.items.length) return false;
+        return a.items.every((it, i) => this.deepEqual(it, bb.items[i]));
+      }
+      case 'object': {
+        const bb = b as typeof a;
+        if (a.entries.size !== bb.entries.size) return false;
+        for (const [key, val] of a.entries) {
+          if (!bb.entries.has(key)) return false;
+          if (!this.deepEqual(val, bb.entries.get(key)!)) return false;
+        }
+        return true;
+      }
+      case 'fn':
+        return a === (b as typeof a);
+      case 'multi': {
+        const bb = b as typeof a;
+        if (a.items.length !== bb.items.length) return false;
+        return a.items.every((it, i) => this.deepEqual(it, bb.items[i]));
+      }
+    }
+  }
+
+  typeofValue(v: Value): string {
+    switch (v.kind) {
+      case 'word':
+        return 'word';
+      case 'num':
+        return 'number';
+      case 'str':
+        return 'string';
+      case 'bool':
+        return 'bool';
+      case 'null':
+        return 'null';
+      case 'array':
+        return 'array';
+      case 'fn':
+        return 'function';
+      case 'object':
+        return 'object';
+      case 'multi':
+        return 'multi';
+    }
+  }
+
+  formatValue(v: Value): string {
+    switch (v.kind) {
+      case 'word':
+        return v.name;
+      case 'num':
+        return String(v.value);
+      case 'str':
+        return v.value;
+      case 'bool':
+        return v.value ? 'true' : 'false';
+      case 'null':
+        return 'null';
+      case 'array':
+        return `[${v.items.map((it) => this.formatValue(it)).join(' ')}]`;
+      case 'fn':
+        return '<fn>';
+      case 'object':
+        return `{ ${[...v.entries.entries()]
+          .map(([k, val]) => `${JSON.stringify(k)}: ${this.formatNestedValue(val)}`)
+          .join(', ')} }`;
+      case 'multi':
+        return v.items.map((it) => this.formatValue(it)).join(' ');
+    }
+  }
+
+  formatNestedValue(v: Value): string {
+    if (v.kind === 'str') return JSON.stringify(v.value);
+    if (v.kind === 'array') return `[${v.items.map((it) => this.formatNestedValue(it)).join(' ')}]`;
+    if (v.kind === 'object') {
+      return `{ ${[...v.entries.entries()]
+        .map(([k, val]) => `${JSON.stringify(k)}: ${this.formatNestedValue(val)}`)
+        .join(', ')} }`;
+    }
+    return this.formatValue(v);
+  }
+
+  /* ---------------- 输出 ---------------- */
+
+  expandValueForEmit(v: Value): Value[] {
+    if (v.kind === 'multi') return v.items;
+    return [v];
+  }
+
+  emitValue(v: Value, node?: { line?: number; col?: number }): void {
+    if (v.kind === 'multi') {
+      for (const item of v.items) this.emitValue(item, node);
+      return;
+    }
+    if (v.kind === 'word') {
+      if (v.name === 'newline') this.pushOutput({ kind: 'line', text: 'line()' });
+      else this.pushOutput({ kind: 'word', text: v.name });
+      return;
+    }
+    if (v.kind === 'array') {
+      let elemType: TypeNode | null = null;
+      try {
+        elemType = this.resolveType(v.elemType);
+      } catch {
+        elemType = null;
+      }
+      if (elemType && elemType.kind === 'prim' && elemType.name === 'word') {
+        for (const item of v.items) this.emitValue(item, node);
+        return;
+      }
+    }
+    this.fail(`类型 ${this.displayType(this.valueType(v))} 不能插入到顶层`, node);
+  }
+
+  pushOutput(item: OutputItem): void {
+    this.output.push(item);
+    this.outputGroups[this.outputGroups.length - 1].push(item);
+  }
+
+  formatOutput(): string {
+    if (this.output.length === 0) return '';
+    const lines: string[] = [];
+    for (const group of this.outputGroups) {
+      let cur: string[] = [];
+      for (const item of group) {
+        if (item.kind === 'line') {
+          cur.push('line()');
+          lines.push(cur.join(' '));
+          cur = [];
+        } else {
+          cur.push(item.text ?? '');
+        }
+      }
+      if (cur.length > 0) lines.push(cur.join(' '));
+    }
+    return lines.length > 0 ? lines.join('\n') + '\n' : '';
+  }
+}
+
+export function compileExcl(source: string, options: CompileOptions = {}): CompileResult {
+  return new Compiler(options).compile(source);
+}

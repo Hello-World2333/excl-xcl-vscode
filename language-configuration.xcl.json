@@ -1,0 +1,12 @@
+{
+  "brackets": [
+    ["(", ")"]
+  ],
+  "autoClosingPairs": [
+    ["(", ")"]
+  ],
+  "surroundingPairs": [
+    ["(", ")"]
+  ],
+  "wordPattern": "([+-]?\\d+(?:\\.\\d+)?|[A-Za-z0-9_.]+)"
+}

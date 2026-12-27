@@ -1,0 +1,17 @@
+{
+  "XCL 换行": {
+    "prefix": "line",
+    "body": "line()",
+    "description": "顶层排版换行"
+  },
+  "XCL 指数": {
+    "prefix": "exp",
+    "body": "exp(${1:word} ${2:power})",
+    "description": "exp(word number)"
+  },
+  "XCL 左右组合": {
+    "prefix": "lr",
+    "body": "lr(${1:a} ${2:b}${3: modifier})",
+    "description": "lr(word word [modifier])"
+  }
+}

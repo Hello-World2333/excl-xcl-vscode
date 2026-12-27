@@ -1,0 +1,119 @@
+{
+  "name": "EXCL",
+  "scopeName": "source.excl",
+  "fileTypes": ["excl"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#directives" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#variables" },
+    { "include": "#typeAnnotation" },
+    { "include": "#assignmentName" },
+    { "include": "#functions" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#modifiers" },
+    { "include": "#operators" },
+    { "include": "#punctuation" },
+    { "include": "#words" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.excl", "match": "//.*$" },
+        { "name": "comment.block.excl", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "directives": {
+      "patterns": [
+        {
+          "name": "meta.preprocessor.define.excl",
+          "match": "^(\\s*)(#define)(\\s+)(\\S+)",
+          "captures": {
+            "2": { "name": "keyword.control.directive.excl" },
+            "4": { "name": "entity.name.macro.excl" }
+          }
+        },
+        {
+          "name": "meta.preprocessor.include.excl",
+          "match": "^(\\s*)(#include)\\b",
+          "captures": {
+            "2": { "name": "keyword.control.directive.excl" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.double.excl", "begin": "\"", "end": "\"", "patterns": [
+          { "name": "constant.character.escape.excl", "match": "\\\\." }
+        ] }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.excl", "match": "\\b\\d+(?:\\.\\d+)?(?:en?\\d+)?\\b" }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        { "name": "variable.language.special.excl", "match": "\\$[@?]" },
+        { "name": "variable.other.excl", "match": "\\$[A-Za-z_][A-Za-z0-9_]*" }
+      ]
+    },
+    "typeAnnotation": {
+      "patterns": [
+        {
+          "match": "(?:^|[\\s(\\[,])([A-Za-z_][A-Za-z0-9_]*)(?=:(?!=|:))",
+          "captures": { "1": { "name": "variable.other.declaration.excl" } }
+        }
+      ]
+    },
+    "assignmentName": {
+      "patterns": [
+        { "name": "variable.other.assignment.excl", "match": "(?<![\\w$])[A-Za-z_][A-Za-z0-9_]*(?=\\s*(?::=|=))" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.excl",
+          "match": "(?<![\\w$])(?:add|sub|mul|div|mod|abs|floor|ceil|round|lt|gt|le|ge|eq|ne|not|and|or|xor|nand|nor|xnor|toBool|toWord|join|pack|slice|indexOf|contains|push|range|has|get|set|del|keys|getKeys|values|merge|split|replace|upper|lower|trim|toString|unpack|getLength|typeof|require|print|error|return|if|while|try|line|exp|lr|ud|oi|ou|od|ol|or|our|oul|odr|odl|over|shrink|flr|fud|fb|vd|d|t|q)(?=\\s*\\()"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.control.excl", "match": "(?<![\\w$])(?:fn|type|return|true|false|newline)(?![\\w])" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "support.type.excl", "match": "(?<![\\w$])(?:Array|word|number|string|bool|null|void|any|function|object)(?![\\w])" }
+      ]
+    },
+    "modifiers": {
+      "patterns": [
+        { "name": "storage.modifier.excl", "match": "(?<![\\w$])(?:eq|first|second|spaced|tight|tighter|more|less|tiny)(?![\\w])" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.assignment.excl", "match": ":=" },
+        { "name": "keyword.operator.excl", "match": "[=|\\-@?]" },
+        { "name": "punctuation.separator.excl", "match": ":" }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.excl", "match": "[()\\[\\]{}<>.$/,;]" }
+      ]
+    },
+    "words": {
+      "patterns": [
+        { "name": "constant.language.word.excl", "match": "[A-Za-z_][A-Za-z0-9_]*" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,175 @@
+{
+  "name": "excl-xcl-vscode",
+  "displayName": "EXCL / XCL 语言工具",
+  "description": "EXCL 与 XCL 的语法高亮、LSP（诊断/补全/跳转定义/重命名/悬停/文档符号）以及兴语换算器和 XWiki 自造字搜索。",
+  "version": "0.1.0",
+  "publisher": "linyun-host",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Other"
+  ],
+  "keywords": [
+    "EXCL",
+    "XCL",
+    "兴语",
+    "linyun"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onLanguage:excl",
+    "onLanguage:xcl",
+    "onCommand:exclXcl.openConverter",
+    "onCommand:exclXcl.searchXwikiGlyphs",
+    "onCommand:exclXcl.openPreview"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "excl",
+        "aliases": [
+          "EXCL",
+          "excl"
+        ],
+        "extensions": [
+          ".excl"
+        ],
+        "configuration": "./language-configuration.excl.json"
+      },
+      {
+        "id": "xcl",
+        "aliases": [
+          "XCL",
+          "xcl"
+        ],
+        "extensions": [
+          ".xcl"
+        ],
+        "configuration": "./language-configuration.xcl.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "excl",
+        "scopeName": "source.excl",
+        "path": "./syntaxes/excl.tmLanguage.json"
+      },
+      {
+        "language": "xcl",
+        "scopeName": "source.xcl",
+        "path": "./syntaxes/xcl.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "excl",
+        "path": "./snippets/excl.json"
+      },
+      {
+        "language": "xcl",
+        "path": "./snippets/xcl.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "exclXcl.openPreview",
+        "title": "EXCL/XCL: 打开实时预览",
+        "category": "EXCL / XCL"
+      },
+      {
+        "command": "exclXcl.openConverter",
+        "title": "EXCL/XCL: 打开换算器",
+        "category": "EXCL / XCL"
+      },
+      {
+        "command": "exclXcl.searchXwikiGlyphs",
+        "title": "EXCL/XCL: 搜索 XWiki 自造字",
+        "category": "EXCL / XCL"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "exclXcl.openPreview",
+          "when": "editorLangId == excl || editorLangId == xcl",
+          "group": "navigation@19"
+        },
+        {
+          "command": "exclXcl.openConverter",
+          "when": "editorLangId == excl || editorLangId == xcl",
+          "group": "navigation@20"
+        },
+        {
+          "command": "exclXcl.searchXwikiGlyphs",
+          "when": "editorLangId == excl || editorLangId == xcl",
+          "group": "navigation@21"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "exclXcl.openPreview",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v",
+        "when": "editorLangId == excl || editorLangId == xcl"
+      },
+      {
+        "command": "exclXcl.openConverter",
+        "key": "ctrl+alt+u",
+        "mac": "cmd+alt+u",
+        "when": "editorLangId == excl || editorLangId == xcl"
+      }
+    ],
+    "configuration": {
+      "title": "EXCL / XCL",
+      "properties": {
+        "exclXcl.diagnostics.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "启用 EXCL / XCL 实时诊断（语法、类型与渲染检查）。"
+        },
+        "exclXcl.diagnostics.disableWarnings": {
+          "type": "boolean",
+          "default": false,
+          "description": "禁用 EXCL 的 warning 诊断；error 仍照常报告并导致编译失败。"
+        },
+        "exclXcl.xwikiApiBaseUrl": {
+          "type": "string",
+          "default": "https://ipv4.linyun.host:62343/proxy/linyun/xwiki/",
+          "description": "XWiki 公开 API 基地址（以 / 结尾），用于“搜索 XWiki 自造字”。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "vsix": "npm run build && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "files": [
+    "dist/**",
+    "media/**",
+    "syntaxes/**",
+    "snippets/**",
+    "language-configuration.excl.json",
+    "language-configuration.xcl.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0",
+    "vscode-languageclient": "^9.0.1",
+    "vscode-languageserver": "^9.0.1",
+    "vscode-languageserver-textdocument": "^1.0.11"
+  }
+}

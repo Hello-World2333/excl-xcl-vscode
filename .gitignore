@@ -1,0 +1,8 @@
+node_modules/
+dist/
+media/webview.js
+media/webview.css
+*.vsix
+.vscode-test/
+*.log
+.DS_Store

@@ -1,0 +1,32 @@
+{
+  "EXCL 函数字面量": {
+    "prefix": "fn",
+    "body": "fn(${1:a:number} { ${0} })",
+    "description": "声明函数字面量"
+  },
+  "EXCL 类型别名": {
+    "prefix": "type",
+    "body": "type<${1:Array<word>}>(\"${2:MyType}\")",
+    "description": "声明类型别名"
+  },
+  "EXCL 模板宏": {
+    "prefix": "#define",
+    "body": "#define ${1:macro} ${0:replacement}",
+    "description": "定义模板宏"
+  },
+  "EXCL 文本包含": {
+    "prefix": "#include",
+    "body": "#include \"${1:file.excl}\"",
+    "description": "文本级包含另一个 EXCL 文件"
+  },
+  "EXCL 条件 thunk": {
+    "prefix": "iff",
+    "body": "if(${1:cond} fn({ ${2} }) fn({ ${0} }))",
+    "description": "if(cond thenFn elseFn)"
+  },
+  "EXCL 循环 thunk": {
+    "prefix": "while",
+    "body": "while(fn({ ${1:cond} }) fn({ ${0} }))",
+    "description": "while(condFn bodyFn)"
+  }
+}
