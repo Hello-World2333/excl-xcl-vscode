@@ -439,7 +439,7 @@ async function updatePreview(): Promise<void> {
         if (issue) {
           const mainPath = sourcePath ? path.resolve(sourcePath) : undefined;
           const readLine = makeSourceLineReader(text, mainPath, readFileOverlay);
-          const loc = mapXclPosToExclSource(xcl, issue.pos, result.xclLineSources, readLine);
+          const loc = mapXclPosToExclSource(xcl, issue.pos, result.xclLineSources, readLine, result.xclWordSources);
           const fileLabel =
             loc.file && mainPath && path.resolve(loc.file) !== mainPath
               ? `${path.basename(loc.file)}:`

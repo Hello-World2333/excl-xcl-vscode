@@ -48,6 +48,18 @@ export interface OutputLineSource {
   file?: string;
 }
 
+export interface OutputWordSource {
+  /** 该词在输出的 XCL 中的 1 基行号、列号与长度。 */
+  xclLine: number;
+  xclCol: number;
+  xclLength: number;
+  /** 对应 EXCL 源码的 1 基行号、列号与长度。 */
+  line: number;
+  col: number;
+  length?: number;
+  file?: string;
+}
+
 export interface CompileResult {
   xcl: string;
   diagnostics: Diagnostic[];
@@ -55,6 +67,8 @@ export interface CompileResult {
   output: OutputItem[];
   /** XCL 每一行对应的 EXCL 源码位置（按输出行顺序，1 基行列）。 */
   xclLineSources?: OutputLineSource[];
+  /** XCL 中每个输出词对应的 EXCL 源码位置，用于把词级渲染错误精确映射回源码。 */
+  xclWordSources?: OutputWordSource[];
 }
 
 export class CompileError extends Error {
@@ -1523,6 +1537,7 @@ export class Compiler {
   private includeLineOrigins: IncludeLineOrigin[] = [];
   private includeDiagnosticCount = 0;
   private lastOutputLineSources: OutputLineSource[] = [];
+  private lastOutputWordSources: OutputWordSource[] = [];
 
   constructor(
     options: CompileOptions = {},
@@ -1635,6 +1650,17 @@ export class Compiler {
             file: origin.file ?? source.file,
           };
         });
+    const xclWordSources = failed
+      ? []
+      : this.lastOutputWordSources.map((source) => {
+          const origin = this.includeLineOrigins[source.line - 1];
+          if (!origin) return source;
+          return {
+            ...source,
+            line: origin.line,
+            file: origin.file ?? source.file,
+          };
+        });
     return {
       // 原子化失败：只要存在 error 级诊断，整个编译失败，不返回部分 XCL 或部分输出；warning 不阻断。
       xcl,
@@ -1642,6 +1668,7 @@ export class Compiler {
       prints: this.prints.slice(),
       output,
       xclLineSources,
+      xclWordSources,
     };
   }
 
@@ -5419,11 +5446,31 @@ export class Compiler {
 
   formatOutput(): string {
     this.lastOutputLineSources = [];
+    this.lastOutputWordSources = [];
     if (this.output.length === 0) return '';
     const lines: string[] = [];
     const flush = (cur: OutputItem[]) => {
       if (cur.length === 0) return;
-      lines.push(cur.map((item) => (item.kind === 'line' ? 'line()' : (item.text ?? ''))).join(' '));
+      const rendered = cur.map((item) => (item.kind === 'line' ? 'line()' : (item.text ?? '')));
+      const xclLine = lines.length + 1;
+      let xclCol = 1;
+      for (let i = 0; i < cur.length; i++) {
+        const item = cur[i];
+        const text = rendered[i];
+        if (item.line !== undefined) {
+          this.lastOutputWordSources.push({
+            xclLine,
+            xclCol,
+            xclLength: text.length,
+            line: item.line,
+            col: item.col ?? 1,
+            length: item.length,
+            file: item.file,
+          });
+        }
+        xclCol += text.length + 1;
+      }
+      lines.push(rendered.join(' '));
       const source = cur.find((item) => item.line !== undefined);
       if (source && source.line !== undefined) {
         this.lastOutputLineSources.push({

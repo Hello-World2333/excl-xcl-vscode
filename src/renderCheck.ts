@@ -1,4 +1,4 @@
-import type { CompileResult, OutputLineSource } from './vendor/excl/compiler.ts';
+import type { CompileResult, OutputLineSource, OutputWordSource } from './vendor/excl/compiler.ts';
 import type { Dictionary } from './vendor/xcl/dictionary.ts';
 import { evalNode, parseDslResult } from './vendor/xcl/dsl.ts';
 
@@ -64,35 +64,73 @@ export interface ExclSourceLocation {
   file?: string;
 }
 
+function isXclWordChar(ch: string | undefined): boolean {
+  return !!ch && /[A-Za-z0-9_.-]/.test(ch);
+}
+
+function xclTokenAround(source: string, pos: number): string {
+  const clamped = Math.max(0, Math.min(pos, source.length));
+  let start = clamped;
+  let end = clamped;
+  while (start > 0 && isXclWordChar(source[start - 1])) start -= 1;
+  while (end < source.length && isXclWordChar(source[end])) end += 1;
+  return source.slice(start, end);
+}
+
+function findWholeToken(lineText: string, token: string, fromIndex: number, maxEnd?: number): number {
+  let at = lineText.indexOf(token, fromIndex);
+  while (at >= 0) {
+    const end = at + token.length;
+    if (maxEnd !== undefined && end > maxEnd) return -1;
+    const beforeOk = at === 0 || !isXclWordChar(lineText[at - 1]);
+    const afterOk = end >= lineText.length || !isXclWordChar(lineText[end]);
+    if (beforeOk && afterOk) return at;
+    at = lineText.indexOf(token, at + 1);
+  }
+  return -1;
+}
+
 /**
  * 把 XCL 输出中的字符偏移映射回 EXCL 源码位置。
- * 优先用编译结果里的 xclLineSources；若能在源码行里找到对应词，再收窄列号。
+ * 优先用编译结果里的 xclWordSources 按输出词精确定位；旧结果没有词级映射时退回 xclLineSources，
+ * 并在源码行里按完整词边界查找（避免把 tran 误匹配到前面 translate 的前缀）。
  */
 export function mapXclPosToExclSource(
   xcl: string,
   pos: number,
   lineSources: OutputLineSource[] | undefined,
   readLine: (file: string | undefined, line: number) => string | undefined,
+  wordSources?: OutputWordSource[],
 ): ExclSourceLocation {
-  const xclPos = xclLineColAt(xcl, pos);
+  const clampedPos = Math.max(0, Math.min(pos, xcl.length));
+  const xclPos = xclLineColAt(xcl, clampedPos);
+  const wordSource = wordSources?.find(
+    (ws) =>
+      ws.xclLine === xclPos.line &&
+      xclPos.col >= ws.xclCol &&
+      xclPos.col < ws.xclCol + Math.max(1, ws.xclLength),
+  );
   const lineSource = lineSources?.[xclPos.line - 1];
-  if (!lineSource) return { line: 1, col: 1 };
-  const lineText = readLine(lineSource.file, lineSource.line);
-  let col = lineSource.col;
-  let length = lineSource.length;
+  const base = wordSource ?? lineSource;
+  if (!base) return { line: 1, col: 1 };
+  let col = base.col;
+  let length = base.length;
+  const lineText = readLine(base.file, base.line);
   if (lineText) {
-    const tokenMatch = /^[A-Za-z0-9_.]+/.exec(xcl.slice(Math.max(0, Math.min(pos, xcl.length))));
-    const token = tokenMatch?.[0];
+    const token = xclTokenAround(xcl, clampedPos);
     if (token) {
       const startIndex = Math.max(0, col - 1);
-      const foundAt = lineText.indexOf(token, startIndex);
+      const maxEnd = base.length !== undefined ? startIndex + base.length : undefined;
+      const foundAt = findWholeToken(lineText, token, startIndex, maxEnd);
       if (foundAt >= 0) {
         col = foundAt + 1;
-        length = Math.min(token.length, lineSource.length ?? token.length);
+        length = token.length;
+      } else if (wordSource && wordSource.length === undefined) {
+        length = token.length;
       }
     }
   }
-  return { line: lineSource.line, col, length, file: lineSource.file };
+  return { line: base.line, col, length, file: base.file };
 }
 
 /** 读取映射所需源码行的通用助手；file 为空时读主文件。 */
@@ -118,4 +156,8 @@ export function makeSourceLineReader(
 
 export function lineSourcesOfResult(result: CompileResult): OutputLineSource[] | undefined {
   return result.xclLineSources;
+}
+
+export function wordSourcesOfResult(result: CompileResult): OutputWordSource[] | undefined {
+  return result.xclWordSources;
 }

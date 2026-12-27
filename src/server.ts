@@ -1088,7 +1088,7 @@ function validateExcl(doc: TextDocument, text: string): { main: Diagnostic[]; ex
     const issue = checkXclRenderable(result.xcl, dictionary());
     if (issue) {
       const readLine = makeSourceLineReader(text, mainPath, readFileOverlay);
-      const loc = mapXclPosToExclSource(result.xcl, issue.pos, result.xclLineSources, readLine);
+      const loc = mapXclPosToExclSource(result.xcl, issue.pos, result.xclLineSources, readLine, result.xclWordSources);
       let targetDoc = doc;
       let targetUri = doc.uri;
       if (loc.file) {

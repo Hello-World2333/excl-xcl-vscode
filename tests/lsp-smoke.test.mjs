@@ -561,6 +561,26 @@ test('EXCL LSP: macro-expanded invalid XCL reports render error at macro source 
   }
 });
 
+test('EXCL LSP: render error word offset points to the actual colliding word', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-render-word-offset.excl').href;
+    const line = 'translate by idea and translate by symbol tran';
+    const text = `${line}\n`;
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    const diagnostics = await wait;
+    const renderError = diagnostics.find((d) => d.message.includes('XCL 渲染错误：未找到文字：tran'));
+    assert.ok(renderError, JSON.stringify(diagnostics));
+    assert.equal(renderError.range.start.line, 0);
+    assert.equal(renderError.range.start.character, line.lastIndexOf('tran'));
+  } finally {
+    await client.close();
+  }
+});
+
 test('EXCL LSP: definition resolves across #include and require()', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-def-'));
   const client = await setup();
