@@ -34,6 +34,7 @@ import { lex, type Token } from './vendor/excl/lexer.ts';
 import type { Dictionary, WordEntry } from './vendor/xcl/dictionary.ts';
 import { loadDictionary } from './vendor/xcl/loadDictionary.ts';
 import { evalNode, parseDslResult, modifiersFor } from './vendor/xcl/dsl.ts';
+import { checkXclRenderable, makeSourceLineReader, mapXclPosToExclSource } from './renderCheck.ts';
 import {
   DSL_FUNCTIONS,
   dslCompletionContext,
@@ -754,7 +755,7 @@ function collectExclSymbols(text: string): ExclSymbol[] {
     // 行首的变量/函数声明：name=..., name:=..., name:Type=..., name:Type:=..., name:Type
     const assign =
       /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(?::([^=\n]+?))?(:=|=|$)/.exec(line);
-    if (assign) {
+    if (assign && (assign[3] !== undefined || (assign[4] ?? '') !== '')) {
       const name = assign[2];
       const nameIndex = line.indexOf(name, assign[1].length);
       const op = assign[4] ?? '';
@@ -979,6 +980,51 @@ function validateExcl(doc: TextDocument, text: string): { main: Diagnostic[]; ex
       const list = extra.get(targetUri) ?? [];
       list.push(diagnostic);
       extra.set(targetUri, list);
+    }
+  }
+  const hasCompileErrors = result.diagnostics.some((item) => item.severity === 'error');
+  if (!hasCompileErrors && result.xcl.trim()) {
+    const issue = checkXclRenderable(result.xcl, dictionary());
+    if (issue) {
+      const readLine = makeSourceLineReader(text, mainPath, (filePath) => {
+        try {
+          return fs.readFileSync(filePath, 'utf8');
+        } catch {
+          return undefined;
+        }
+      });
+      const loc = mapXclPosToExclSource(result.xcl, issue.pos, result.xclLineSources, readLine);
+      let targetDoc = doc;
+      let targetUri = doc.uri;
+      if (loc.file) {
+        const targetPath = path.resolve(loc.file);
+        if (mainPath && targetPath !== mainPath) {
+          targetUri = pathToFileURL(targetPath).href;
+          const open = documents.get(targetUri);
+          if (open) {
+            targetDoc = open;
+          } else {
+            try {
+              targetDoc = TextDocument.create(targetUri, 'excl', 0, fs.readFileSync(targetPath, 'utf8'));
+            } catch {
+              targetDoc = doc;
+              targetUri = doc.uri;
+            }
+          }
+        }
+      }
+      const diagnostic: Diagnostic = {
+        severity: DiagnosticSeverity.Error,
+        source: 'excl',
+        message: `XCL 渲染错误：${issue.message}`,
+        range: diagnosticRangeForLineCol(targetDoc, loc.line, loc.col, loc.length ?? 0),
+      };
+      if (targetUri === doc.uri) main.push(diagnostic);
+      else {
+        const list = extra.get(targetUri) ?? [];
+        list.push(diagnostic);
+        extra.set(targetUri, list);
+      }
     }
   }
   return { main, extra };
@@ -1416,23 +1462,199 @@ function hoverExcl(doc: TextDocument, position: Position): Hover | null {
   return null;
 }
 
+interface ExclImportRef {
+  kind: 'include' | 'require';
+  targetPath: string;
+  start: number;
+  end: number;
+  varName?: string;
+}
+
+function tokenRawLength(token: Token): number {
+  return Math.max(1, (token.raw ?? token.value).length);
+}
+
+/** 用词法记号解析当前文件的 #include 与 require()，带源码偏移范围。 */
+function parseExclImports(text: string, docPath: string | null): ExclImportRef[] {
+  const refs: ExclImportRef[] = [];
+  let lexed;
+  try {
+    lexed = lex(text);
+  } catch {
+    return refs;
+  }
+  const tokens = lexed.tokens.filter((token) => token.type !== 'eof');
+  const starts = lineStartsOf(text);
+  const offsets = tokens.map((token) => (starts[token.line - 1] ?? 0) + (token.col - 1));
+  const dir = docPath ? path.dirname(docPath) : process.cwd();
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'ident' && token.value === '#include') {
+      const next = tokens[i + 1];
+      if (next?.type === 'string') {
+        refs.push({
+          kind: 'include',
+          targetPath: path.resolve(dir, next.value),
+          start: offsets[i],
+          end: offsets[i + 1] + tokenRawLength(next),
+        });
+      }
+      continue;
+    }
+    if (
+      token.type === 'ident' &&
+      token.value === 'require' &&
+      tokens[i + 1]?.type === 'punct' &&
+      tokens[i + 1].value === '(' &&
+      tokens[i + 2]?.type === 'string'
+    ) {
+      let end = offsets[i + 2] + tokenRawLength(tokens[i + 2]);
+      if (tokens[i + 3]?.type === 'punct' && tokens[i + 3].value === ')') {
+        end = offsets[i + 3] + 1;
+      }
+      const lineStart = text.lastIndexOf('\n', offsets[i] - 1) + 1;
+      const prefix = text.slice(lineStart, offsets[i]);
+      const assign = /(?:^|[;\s])([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]*?)?(?::=|=)\s*$/.exec(prefix);
+      refs.push({
+        kind: 'require',
+        targetPath: path.resolve(dir, tokens[i + 2].value),
+        start: offsets[i],
+        end,
+        varName: assign?.[1],
+      });
+    }
+  }
+  return refs;
+}
+
+function readExclFileText(filePath: string): string | undefined {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function locationAtOffset(filePath: string, text: string, start: number, end = start + 1): Location {
+  const starts = lineStartsOf(text);
+  const posAt = (offset: number): Position => {
+    const clamped = Math.max(0, Math.min(offset, text.length));
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi + 1) / 2);
+      if (starts[mid] <= clamped) lo = mid;
+      else hi = mid - 1;
+    }
+    return Position.create(lo, clamped - starts[lo]);
+  };
+  return Location.create(
+    pathToFileURL(path.resolve(filePath)).href,
+    Range.create(posAt(start), posAt(Math.max(end, start + 1))),
+  );
+}
+
+/** 按文本展开顺序收集当前文件直接/间接 #include 的文件。 */
+function collectIncludedFiles(
+  docPath: string,
+  visited = new Set<string>(),
+  depth = 0,
+): { path: string; text: string }[] {
+  const out: { path: string; text: string }[] = [];
+  if (depth > 32) return out;
+  const text = readExclFileText(docPath);
+  if (text === undefined) return out;
+  for (const ref of parseExclImports(text, docPath)) {
+    if (ref.kind !== 'include') continue;
+    const target = path.resolve(ref.targetPath);
+    if (visited.has(target)) continue;
+    const includedText = readExclFileText(target);
+    if (includedText === undefined) continue;
+    visited.add(target);
+    out.push({ path: target, text: includedText });
+    out.push(...collectIncludedFiles(target, visited, depth + 1));
+  }
+  return out;
+}
+
+function findObjectFieldDefinition(text: string, key: string): { start: number; end: number } | null {
+  let lexed;
+  try {
+    lexed = lex(text);
+  } catch {
+    return null;
+  }
+  const tokens = lexed.tokens.filter((token) => token.type !== 'eof');
+  const starts = lineStartsOf(text);
+  const offsets = tokens.map((token) => (starts[token.line - 1] ?? 0) + (token.col - 1));
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const token = tokens[i];
+    const next = tokens[i + 1];
+    if (token.type === 'ident' && token.value === key && next.type === 'punct' && next.value === '=') {
+      return { start: offsets[i], end: offsets[i] + key.length };
+    }
+  }
+  return null;
+}
+
+/** 在目标文件中查找导出符号（顶层声明、对象字段、以及其 #include 的文件）。 */
+function findExportedSymbolInFile(filePath: string, name: string, visited = new Set<string>()): Location | null {
+  const resolved = path.resolve(filePath);
+  if (visited.has(resolved)) return null;
+  visited.add(resolved);
+  const text = readExclFileText(resolved);
+  if (text === undefined) return null;
+  const symbol = collectExclSymbols(text).find((item) => item.name === name);
+  if (symbol) return locationAtOffset(resolved, text, symbol.offset, symbol.endOffset);
+  const field = findObjectFieldDefinition(text, name);
+  if (field) return locationAtOffset(resolved, text, field.start, field.end);
+  for (const included of collectIncludedFiles(resolved)) {
+    const includedSymbol = collectExclSymbols(included.text).find((item) => item.name === name);
+    if (includedSymbol) {
+      return locationAtOffset(included.path, included.text, includedSymbol.offset, includedSymbol.endOffset);
+    }
+    const includedField = findObjectFieldDefinition(included.text, name);
+    if (includedField) {
+      return locationAtOffset(included.path, included.text, includedField.start, includedField.end);
+    }
+  }
+  return null;
+}
+
+function requireTargetForMemberAccess(text: string, docPath: string, identStart: number): string | null {
+  const lineStart = text.lastIndexOf('\n', identStart - 1) + 1;
+  const before = text.slice(lineStart, identStart);
+  const match = /([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*$/.exec(before);
+  if (!match) return null;
+  const receiver = match[1];
+  for (const ref of parseExclImports(text, docPath)) {
+    if (ref.kind === 'require' && ref.varName === receiver) return ref.targetPath;
+  }
+  return null;
+}
+
 function filePathDefinition(doc: TextDocument, text: string, offset: number): Location | null {
   try {
-    if (doc.uri.startsWith('file://')) {
-      const dir = path.dirname(fileURLToPath(doc.uri));
-      const lineStart = text.lastIndexOf('\n', offset - 1) + 1;
-      const lineEndRaw = text.indexOf('\n', offset);
-      const lineEnd = lineEndRaw === -1 ? text.length : lineEndRaw;
-      const line = text.slice(lineStart, lineEnd);
-      const col = offset - lineStart;
-      const isInclude = /^\s*#include\b/.test(line);
-      const isRequire = /require\s*\(/.test(line);
-      if (isInclude || isRequire) {
-        for (const quote of quoteRanges(line)) {
-          if (col >= quote.start && col <= quote.end) {
-            const target = path.resolve(dir, quote.content);
-            return Location.create(pathToFileURL(target).href, Range.create(0, 0, 0, 0));
-          }
+    if (!doc.uri.startsWith('file://')) return null;
+    const docPath = path.resolve(fileURLToPath(doc.uri));
+    for (const ref of parseExclImports(text, docPath)) {
+      if (offset >= ref.start && offset <= ref.end) {
+        return Location.create(pathToFileURL(ref.targetPath).href, Range.create(0, 0, 0, 0));
+      }
+    }
+    const dir = path.dirname(docPath);
+    const lineStart = text.lastIndexOf('\n', offset - 1) + 1;
+    const lineEndRaw = text.indexOf('\n', offset);
+    const lineEnd = lineEndRaw === -1 ? text.length : lineEndRaw;
+    const line = text.slice(lineStart, lineEnd);
+    const col = offset - lineStart;
+    const isInclude = /^\s*#include\b/.test(line);
+    const isRequire = /require\s*\(/.test(line);
+    if (isInclude || isRequire) {
+      for (const quote of quoteRanges(line)) {
+        if (col >= quote.start && col <= quote.end) {
+          const target = path.resolve(dir, quote.content);
+          return Location.create(pathToFileURL(target).href, Range.create(0, 0, 0, 0));
         }
       }
     }
@@ -1449,12 +1671,40 @@ function definitionExcl(doc: TextDocument, position: Position): Location | null 
   if (pathLocation) return pathLocation;
   const ident = identifierAt(text, offset);
   if (!ident) return null;
+  const docPath = uriToFilePath(doc.uri);
+
+  // require 模块对象成员访问：mod.foo → 目标文件里的 foo 定义
+  if (docPath) {
+    const requireTarget = requireTargetForMemberAccess(text, docPath, ident.start);
+    if (requireTarget) {
+      const targetLocation = findExportedSymbolInFile(requireTarget, ident.name);
+      if (targetLocation) return targetLocation;
+    }
+  }
+
+  // 当前文件内的声明（真正变量/函数/类型/宏/参数）
   const symbol = findSymbol(collectExclSymbols(text), ident.name, offset);
-  if (!symbol) return null;
-  return Location.create(
-    doc.uri,
-    Range.create(doc.positionAt(symbol.offset), doc.positionAt(symbol.endOffset)),
-  );
+  if (symbol) {
+    return Location.create(
+      doc.uri,
+      Range.create(doc.positionAt(symbol.offset), doc.positionAt(symbol.endOffset)),
+    );
+  }
+
+  // #include 是文本复制粘贴：在当前文件找不到时，到被包含文件（含递归包含）里找定义
+  if (docPath) {
+    for (const included of collectIncludedFiles(docPath)) {
+      const includedSymbol = collectExclSymbols(included.text).find((item) => item.name === ident.name);
+      if (includedSymbol) {
+        return locationAtOffset(included.path, included.text, includedSymbol.offset, includedSymbol.endOffset);
+      }
+      const includedField = findObjectFieldDefinition(included.text, ident.name);
+      if (includedField) {
+        return locationAtOffset(included.path, included.text, includedField.start, includedField.end);
+      }
+    }
+  }
+  return null;
 }
 
 function symbolKindOf(symbol: ExclSymbol): SymbolKind {

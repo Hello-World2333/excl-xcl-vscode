@@ -11,6 +11,7 @@ import {
 import { loadDictionary } from './vendor/xcl/loadDictionary.ts';
 import type { Dictionary } from './vendor/xcl/dictionary.ts';
 import { renderXclSvg } from './renderPreview.ts';
+import { checkXclRenderable, makeSourceLineReader, mapXclPosToExclSource } from './renderCheck.ts';
 import { compileExcl } from './vendor/excl/compiler.ts';
 
 const DEFAULT_XWIKI_API = 'https://ipv4.linyun.host:62343/proxy/linyun/xwiki/';
@@ -362,6 +363,34 @@ async function updatePreview(): Promise<void> {
       const hasError = result.diagnostics.some((item) => item.severity === 'error');
       xcl = hasError ? '' : result.xcl;
       if (hasError) renderError = '编译失败：请先修复下方错误，预览已暂停。';
+      if (!hasError && xcl.trim()) {
+        const issue = checkXclRenderable(xcl, getDictionary());
+        if (issue) {
+          const mainPath = sourcePath ? path.resolve(sourcePath) : undefined;
+          const readLine = makeSourceLineReader(text, mainPath, (filePath) => {
+            try {
+              return fs.readFileSync(filePath, 'utf8');
+            } catch {
+              return undefined;
+            }
+          });
+          const loc = mapXclPosToExclSource(xcl, issue.pos, result.xclLineSources, readLine);
+          const fileLabel =
+            loc.file && mainPath && path.resolve(loc.file) !== mainPath
+              ? `${path.basename(loc.file)}:`
+              : '';
+          renderError = `XCL 渲染错误：${issue.message}（源码位置 ${fileLabel}${loc.line}:${loc.col}）`;
+          diagnostics.push({
+            severity: 'error',
+            line: loc.line,
+            col: loc.col,
+            message: `XCL 渲染错误：${issue.message}`,
+            ...(loc.file && mainPath && path.resolve(loc.file) !== mainPath
+              ? { file: path.basename(loc.file) }
+              : {}),
+          });
+        }
+      }
     } catch (error) {
       renderError = error instanceof Error ? error.message : String(error);
       diagnostics = [{ severity: 'error', line: 1, col: 1, message: renderError }];

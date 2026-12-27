@@ -2,7 +2,7 @@
   "name": "excl-xcl-vscode",
   "displayName": "EXCL / XCL 语言工具",
   "description": "EXCL 与 XCL 的语法高亮、LSP（诊断/补全/跳转定义/重命名/悬停/文档符号）、实时预览、兴语换算器和 XWiki 自造字搜索。",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "publisher": "linyun-host",
   "license": "MIT",
   "engines": {

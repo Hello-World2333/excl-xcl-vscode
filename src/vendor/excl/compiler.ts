@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { lex, type MacroDef, type Token } from './lexer.ts';
-import { expandIncludes, type IncludeDiagnostic } from './include.ts';
+import { expandIncludesDetailed, type IncludeDiagnostic, type IncludeLineOrigin } from './include.ts';
 
 /* ================================================================== *
  * 公共类型
@@ -32,6 +32,18 @@ export interface CompileOptions {
 export interface OutputItem {
   kind: 'word' | 'line' | 'blank';
   text?: string;
+  /** 该输出项对应的源码位置（已映射回原始文件与行列）。 */
+  line?: number;
+  col?: number;
+  length?: number;
+  file?: string;
+}
+
+export interface OutputLineSource {
+  line: number;
+  col: number;
+  length?: number;
+  file?: string;
 }
 
 export interface CompileResult {
@@ -39,6 +51,8 @@ export interface CompileResult {
   diagnostics: Diagnostic[];
   prints: string[];
   output: OutputItem[];
+  /** XCL 每一行对应的 EXCL 源码位置（按输出行顺序，1 基行列）。 */
+  xclLineSources?: OutputLineSource[];
 }
 
 export class CompileError extends Error {
@@ -1439,6 +1453,10 @@ export class Compiler {
   private functionRecords: { expr: Extract<Expr, { kind: 'fn' }>; closure: Scope; sourcePath: string | null; typeBindings?: Map<string, TypeNode> }[] = [];
   private staticCheckedFns = new WeakSet<object>();
   private warnedBareIdents = new WeakSet<object>();
+  /** #include 展开后的行号 → 原始文件/行号映射。 */
+  private includeLineOrigins: IncludeLineOrigin[] = [];
+  private includeDiagnosticCount = 0;
+  private lastOutputLineSources: OutputLineSource[] = [];
 
   constructor(
     options: CompileOptions = {},
@@ -1459,7 +1477,9 @@ export class Compiler {
   compile(source: string): CompileResult {
     this.moduleReturnValue = NULL_VALUE;
     const includeDiagnostics: IncludeDiagnostic[] = [];
-    const expanded = expandIncludes(source, this.currentFile, includeDiagnostics);
+    const expandedResult = expandIncludesDetailed(source, this.currentFile, includeDiagnostics);
+    const expanded = expandedResult.text;
+    this.includeLineOrigins = expandedResult.lineOrigins;
     for (const d of includeDiagnostics) {
       const diag: Diagnostic = {
         line: d.line,
@@ -1468,9 +1488,11 @@ export class Compiler {
         severity: 'error',
         message: d.message,
       };
-      if (this.currentFile) diag.file = this.currentFile;
+      if (d.file) diag.file = d.file;
+      else if (this.currentFile) diag.file = this.currentFile;
       this.diagnostics.push(diag);
     }
+    this.includeDiagnosticCount = includeDiagnostics.length;
     const lexed = lex(expanded);
     for (const d of lexed.diagnostics) {
       const diag: Diagnostic = {
@@ -1529,15 +1551,60 @@ export class Compiler {
     if (!this.diagnostics.some((d) => d.severity === 'error')) {
       this.checkUncalledFunctions();
     }
-    const diagnostics = this.diagnostics.slice().sort((a, b) => a.line - b.line || a.col - b.col);
+    const diagnostics = this.diagnostics
+      .map((d, index) => (index < this.includeDiagnosticCount ? d : this.mapDiagnosticThroughIncludes(d)))
+      .sort((a, b) => a.line - b.line || a.col - b.col);
     const failed = diagnostics.some((d) => d.severity === 'error');
+    const xcl = failed ? '' : this.formatOutput();
+    const output = failed ? [] : this.output.map((item) => this.mapOutputItemThroughIncludes(item));
+    const xclLineSources = failed
+      ? []
+      : this.lastOutputLineSources.map((source) => {
+          const origin = this.includeLineOrigins[source.line - 1];
+          if (!origin) return source;
+          return {
+            ...source,
+            line: origin.line,
+            file: origin.file ?? source.file,
+          };
+        });
     return {
       // 原子化失败：只要存在 error 级诊断，整个编译失败，不返回部分 XCL 或部分输出；warning 不阻断。
-      xcl: failed ? '' : this.formatOutput(),
+      xcl,
       diagnostics,
       prints: this.prints.slice(),
-      output: failed ? [] : this.output.slice(),
+      output,
+      xclLineSources,
     };
+  }
+
+  /** 把 #include 展开文本里的行列映射回原始文件与行号。 */
+  mapDiagnosticThroughIncludes(d: Diagnostic): Diagnostic {
+    if (this.includeLineOrigins.length === 0) return d;
+    const current = this.currentFile ? path.resolve(this.currentFile) : null;
+    const diagFile = d.file ? path.resolve(d.file) : null;
+    if (diagFile && current && diagFile !== current) return d;
+    const origin = this.includeLineOrigins[d.line - 1];
+    if (!origin) return d;
+    const mapped: Diagnostic = { ...d, line: origin.line };
+    if (origin.file) {
+      const originPath = path.resolve(origin.file);
+      if (!current || originPath !== current) mapped.file = originPath;
+    }
+    return mapped;
+  }
+
+  mapOutputItemThroughIncludes(item: OutputItem): OutputItem {
+    if (item.line === undefined || this.includeLineOrigins.length === 0) return item;
+    const origin = this.includeLineOrigins[item.line - 1];
+    if (!origin) return item;
+    const mapped: OutputItem = { ...item, line: origin.line };
+    if (origin.file) {
+      const current = this.currentFile ? path.resolve(this.currentFile) : null;
+      const originPath = path.resolve(origin.file);
+      if (!current || originPath !== current) mapped.file = originPath;
+    }
+    return mapped;
   }
 
   addDiagnostic(
@@ -3003,10 +3070,16 @@ export class Compiler {
             stmt.length ?? stmt.name.length,
           );
         }
-        this.pushOutput({ kind: 'word', text: stmt.name });
+        this.pushOutput({
+          kind: 'word',
+          text: stmt.name,
+          line: stmt.line,
+          col: stmt.col,
+          length: stmt.length ?? stmt.name.length,
+        });
         return;
       case 'blank':
-        this.pushOutput({ kind: 'blank', text: '|' });
+        this.pushOutput({ kind: 'blank', text: '|', line: stmt.line, col: stmt.col, length: stmt.length ?? 1 });
         return;
       case 'topExpr': {
         // 顶层不管表达式是否显式（$fn()、(unpack($v)) 等），直接调用都保留全部多返回值，
@@ -3686,6 +3759,19 @@ export class Compiler {
     if (value.kind === 'multi') return value.items.slice();
     return [value];
   }
+  /**
+   * 求值 XCL 结构函数（lr/ud/.../exp 等）的操作数或修饰符。
+   * XCL 是 EXCL 的超集：在 XCL 结构函数参数里，裸写的词如 eq/over/line 等
+   * 即使与 EXCL 内建函数重名，也必须按 XCL 词字面量处理，否则原本合法的
+   * XCL 结构（例如 lr(ud(person remain eq) solidness)）会被误当成函数值。
+   */
+  evalXclStructuralArg(expr: Expr, scope: Scope): Value[] {
+    if (expr.kind === 'ident' && BUILTINS.has(expr.name)) {
+      return [{ kind: 'word', name: expr.name }];
+    }
+    return this.evalArgRawValues(expr, scope, undefined);
+  }
+
 
   collapseValues(values: Value[]): Value {
     if (values.length === 0) return NULL_VALUE;
@@ -4087,8 +4173,17 @@ export class Compiler {
     let evalArgs: Value[] | null = null;
     if (!deferArgs) {
       evalArgs = [];
-      for (const a of args) {
-        evalArgs.push(...this.evalArgRawValues(a, scope, undefined));
+      for (let ai = 0; ai < args.length; ai++) {
+        const a = args[ai];
+        const xclWordArg =
+          BIN_OPS.has(name) ||
+          UN_OPS.has(name) ||
+          (name === 'exp' && ai === 0);
+        if (xclWordArg) {
+          evalArgs.push(...this.evalXclStructuralArg(a, scope));
+        } else {
+          evalArgs.push(...this.evalArgRawValues(a, scope, undefined));
+        }
       }
     }
     const argCount = evalArgs ? evalArgs.length : args.length;
@@ -5088,14 +5183,18 @@ export class Compiler {
     return [v];
   }
 
-  emitValue(v: Value, node?: { line?: number; col?: number }): void {
+  emitValue(v: Value, node?: { line?: number; col?: number; length?: number }): void {
     if (v.kind === 'multi') {
       for (const item of v.items) this.emitValue(item, node);
       return;
     }
+    const loc =
+      node?.line !== undefined
+        ? { line: node.line, col: node.col ?? 1, length: node.length }
+        : {};
     if (v.kind === 'word') {
-      if (v.name === 'newline') this.pushOutput({ kind: 'line', text: 'line()' });
-      else this.pushOutput({ kind: 'word', text: v.name });
+      if (v.name === 'newline') this.pushOutput({ kind: 'line', text: 'line()', ...loc });
+      else this.pushOutput({ kind: 'word', text: v.name, ...loc });
       return;
     }
     if (v.kind === 'array') {
@@ -5119,20 +5218,36 @@ export class Compiler {
   }
 
   formatOutput(): string {
+    this.lastOutputLineSources = [];
     if (this.output.length === 0) return '';
     const lines: string[] = [];
+    const flush = (cur: OutputItem[]) => {
+      if (cur.length === 0) return;
+      lines.push(cur.map((item) => (item.kind === 'line' ? 'line()' : (item.text ?? ''))).join(' '));
+      const source = cur.find((item) => item.line !== undefined);
+      if (source && source.line !== undefined) {
+        this.lastOutputLineSources.push({
+          line: source.line,
+          col: source.col ?? 1,
+          length: source.length,
+          file: source.file,
+        });
+      } else {
+        this.lastOutputLineSources.push({ line: 1, col: 1 });
+      }
+    };
     for (const group of this.outputGroups) {
-      let cur: string[] = [];
+      let cur: OutputItem[] = [];
       for (const item of group) {
         if (item.kind === 'line') {
-          cur.push('line()');
-          lines.push(cur.join(' '));
+          cur.push(item);
+          flush(cur);
           cur = [];
         } else {
-          cur.push(item.text ?? '');
+          cur.push(item);
         }
       }
-      if (cur.length > 0) lines.push(cur.join(' '));
+      flush(cur);
     }
     return lines.length > 0 ? lines.join('\n') + '\n' : '';
   }

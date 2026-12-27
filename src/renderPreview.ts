@@ -1,8 +1,9 @@
 import type { Dictionary } from './vendor/xcl/dictionary.ts';
-import { evalNode, parseDslResult, type Node } from './vendor/xcl/dsl.ts';
+import { parseDslResult, type Node } from './vendor/xcl/dsl.ts';
 import type { Shape } from './vendor/xcl/geometry.ts';
 import { sentenceToSvg } from './vendor/xcl/render.ts';
 import { visualShape } from './vendor/xcl/visualShape.ts';
+import { checkXclRenderable, xclLineColAt } from './renderCheck.ts';
 
 export interface RenderPreviewOptions {
   cell?: number;
@@ -38,26 +39,19 @@ export function renderXclSvg(
 ): RenderPreviewResult {
   const warnings: string[] = [];
   if (!source.trim()) return { svg: '', error: '请输入 XCL', warnings };
+  const issue = checkXclRenderable(source, dict);
+  if (issue) {
+    const pos = xclLineColAt(source, issue.pos);
+    const where = issue.pos > 0 ? `（第 ${pos.line} 行第 ${pos.col} 列）` : '';
+    return { svg: '', error: `${issue.message}${where}`, warnings };
+  }
   const parsed = parseDslResult(source, dict);
-  if (parsed.errors.length > 0) {
-    const first = parsed.errors[0];
-    return { svg: '', error: `${first.message}（位置 ${first.pos}）`, warnings };
+  const nodes = parsed.nodes;
+  for (const node of nodes) {
+    if (node.kind === 'exp' && Math.abs(node.power) > 64) warnings.push('指数绝对值不能超过 64');
   }
-  let total = 0;
-  for (const node of parsed.nodes) {
-    if (node.kind === 'line') continue;
-    try {
-      const shape = evalNode(node, dict);
-      total += shape.length;
-      if (node.kind === 'exp' && Math.abs(node.power) > 64) warnings.push('指数绝对值不能超过 64');
-    } catch (error) {
-      return { svg: '', error: error instanceof Error ? error.message : String(error), warnings };
-    }
-  }
-  if (total === 0) return { svg: '', error: 'XCL 必须包含可见字形', warnings };
-  if (total > 16384) return { svg: '', error: 'XCL 展开后总计不能超过 16384 笔画', warnings };
   try {
-    const svg = sentenceToSvg(nodesToRows(parsed.nodes, dict), {
+    const svg = sentenceToSvg(nodesToRows(nodes, dict), {
       cell: options.cell ?? 96,
       padding: options.padding ?? 8,
       stroke: options.stroke ?? 'currentColor',

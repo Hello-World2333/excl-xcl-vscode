@@ -541,3 +541,110 @@ test('EXCL LSP: variable completion distinguishes identifier case', async () => 
     await client.close();
   }
 });
+
+test('EXCL LSP: macro-expanded invalid XCL reports render error at macro source position', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-render-macro.excl').href;
+    const text = '#define w badword\nme welcome\nw\n';
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    const diagnostics = await wait;
+    const renderError = diagnostics.find((d) => d.message.includes('XCL 渲染错误：未找到文字：badword'));
+    assert.ok(renderError, JSON.stringify(diagnostics));
+    assert.equal(renderError.range.start.line, 2);
+    assert.equal(renderError.range.start.character, 0);
+  } finally {
+    await client.close();
+  }
+});
+
+test('EXCL LSP: definition resolves across #include and require()', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-def-'));
+  const client = await setup();
+  try {
+    const libPath = path.join(dir, 'lib.excl');
+    const modPath = path.join(dir, 'mod.excl');
+    const mainPath = path.join(dir, 'main.excl');
+    const libText = 'helper=fn(x:number { return($x) })\n#define greet me\n';
+    const modText = 'helper=fn(x:number { return($x) })\nreturn({ helper=$helper })\n';
+    const mainText = '#include "lib.excl"\nmod=require("mod.excl")\nhelper(1)\ngreet\nmod.helper(2)\n';
+    fs.writeFileSync(libPath, libText, 'utf8');
+    fs.writeFileSync(modPath, modText, 'utf8');
+    fs.writeFileSync(mainPath, mainText, 'utf8');
+    const uri = pathToFileURL(mainPath).href;
+    const libUri = pathToFileURL(libPath).href;
+    const modUri = pathToFileURL(modPath).href;
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text: mainText },
+    });
+    await wait;
+
+    const includeFuncDef = await client.request('textDocument/definition', {
+      textDocument: { uri },
+      position: { line: 2, character: 2 },
+    });
+    assert.equal(includeFuncDef.uri, libUri);
+    assert.equal(includeFuncDef.range.start.line, 0);
+    assert.equal(includeFuncDef.range.start.character, 0);
+
+    const includeMacroDef = await client.request('textDocument/definition', {
+      textDocument: { uri },
+      position: { line: 3, character: 1 },
+    });
+    assert.equal(includeMacroDef.uri, libUri);
+    assert.equal(includeMacroDef.range.start.line, 1);
+    assert.equal(includeMacroDef.range.start.character, 8);
+
+    const includePathDef = await client.request('textDocument/definition', {
+      textDocument: { uri },
+      position: { line: 0, character: 12 },
+    });
+    assert.equal(includePathDef.uri, libUri);
+
+    const requirePathDef = await client.request('textDocument/definition', {
+      textDocument: { uri },
+      position: { line: 1, character: 15 },
+    });
+    assert.equal(requirePathDef.uri, modUri);
+
+    const requireMemberDef = await client.request('textDocument/definition', {
+      textDocument: { uri },
+      position: { line: 4, character: 6 },
+    });
+    assert.equal(requireMemberDef.uri, modUri);
+    assert.equal(requireMemberDef.range.start.line, 0);
+    assert.equal(requireMemberDef.range.start.character, 0);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EXCL LSP: diagnostics after #include keep original source line numbers', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-inc-line-'));
+  const client = await setup();
+  try {
+    const libPath = path.join(dir, 'lib.excl');
+    const mainPath = path.join(dir, 'main.excl');
+    fs.writeFileSync(libPath, '// 1\n// 2\n// 3\nx=1\n', 'utf8');
+    const mainText = '#include "lib.excl"\nbad=fn({\n  n:number="oops"\n})\n';
+    fs.writeFileSync(mainPath, mainText, 'utf8');
+    const uri = pathToFileURL(mainPath).href;
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text: mainText },
+    });
+    const diagnostics = await wait;
+    const mismatch = diagnostics.find((d) => d.message.includes('不能将类型 string 赋值给 number'));
+    assert.ok(mismatch, JSON.stringify(diagnostics));
+    assert.equal(mismatch.range.start.line, 2);
+    assert.equal(mismatch.range.start.character, 11);
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
