@@ -1192,3 +1192,54 @@ test('EXCL LSP: object bracket key completion and [ trigger', async () => {
     await client.close();
   }
 });
+
+test('EXCL LSP: Chinese object keys complete via dot/bracket and across files', async () => {
+  const client = await setup();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-cn-keys-'));
+  try {
+    const cases = [
+      { name: 'inferred empty string', text: 'cfg={"名字"="张三" "年龄"=18}\nprint($cfg[""])\n', line: 1, char: 'print($cfg["'.length, expected: ['名字', '年龄'] },
+      { name: 'inferred prefix string', text: 'cfg={"名字"="张三" "年龄"=18}\nprint($cfg["名"])\n', line: 1, char: 'print($cfg["名'.length, expected: ['名字'] },
+      { name: 'inferred plain bracket', text: 'cfg={"名字"="张三" "年龄"=18}\nprint($cfg[])\n', line: 1, char: 'print($cfg['.length, expected: ['名字', '年龄'] },
+      { name: 'nested Chinese key', text: 'cfg={"信息"={"标题"="x"}}\nprint($cfg["信息"][""])\n', line: 1, char: 'print($cfg["信息"]["'.length, expected: ['标题'] },
+      { name: 'explicit Chinese object type', text: 'cfg:{"名字":string "年龄":number}={"名字"="张三" "年龄"=18}\nprint($cfg[""])\n', line: 1, char: 'print($cfg["'.length, expected: ['名字', '年龄'] },
+    ];
+    for (const item of cases) {
+      const filePath = path.join(dir, `case-${item.name.replace(/\s+/g, '-')}.excl`);
+      const uri = pathToFileURL(filePath).href;
+      const wait = client.waitDiagnostics(uri);
+      fs.writeFileSync(filePath, item.text, 'utf8');
+      client.notify('textDocument/didOpen', { textDocument: { uri, languageId: 'excl', version: 1, text: item.text } });
+      await wait;
+      const completion = await client.request('textDocument/completion', {
+        textDocument: { uri },
+        position: { line: item.line, character: item.char },
+      });
+      assert.deepEqual(completion.items.map((entry) => entry.label).sort(), [...item.expected].sort(), item.name);
+      if (item.name === 'inferred prefix string') {
+        assert.equal(completion.items[0].textEdit.newText, '名字', item.name);
+      }
+      if (item.name === 'inferred plain bracket') {
+        const names = completion.items.map((entry) => entry.textEdit.newText).sort();
+        assert.deepEqual(names, ['"名字"', '"年龄"'].sort(), item.name);
+      }
+    }
+    const libPath = path.join(dir, 'lib.excl');
+    const mainPath = path.join(dir, 'main.excl');
+    fs.writeFileSync(libPath, 'cfg={"名字"="张三"}\n', 'utf8');
+    const mainText = '#include "lib.excl"\nprint($cfg[""])\n';
+    fs.writeFileSync(mainPath, mainText, 'utf8');
+    const mainUri = pathToFileURL(mainPath).href;
+    const wait = client.waitDiagnostics(mainUri);
+    client.notify('textDocument/didOpen', { textDocument: { uri: mainUri, languageId: 'excl', version: 1, text: mainText } });
+    await wait;
+    const cross = await client.request('textDocument/completion', {
+      textDocument: { uri: mainUri },
+      position: { line: 1, character: 'print($cfg["'.length },
+    });
+    assert.deepEqual(cross.items.map((entry) => entry.label), ['名字']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    await client.close();
+  }
+});

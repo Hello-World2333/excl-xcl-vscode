@@ -632,7 +632,7 @@ function inferExclExprType(
       })
       .filter((entry): entry is { key: string; typeText: string } => entry !== null);
     if (fields.length === 0) return 'object';
-    return `{${fields.map((field) => `${field.key}:${field.typeText}`).join(' ')}}`;
+    return `{${fields.map((field) => `${formatExclObjectTypeFieldKey(field.key)}:${field.typeText}`).join(' ')}}`;
   }
 
   // $变量、$@、$?、成员访问和下标
@@ -884,8 +884,12 @@ function parseRawObjectFields(typeText: string | undefined): ObjectFieldInfo[] |
   return fields;
 }
 
+function formatExclObjectTypeFieldKey(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : JSON.stringify(name);
+}
+
 function serializeObjectFields(fields: ObjectFieldInfo[]): string {
-  return `{${fields.map((field) => `${field.name}:${field.type}`).join(' ')}}`;
+  return `{${fields.map((field) => `${formatExclObjectTypeFieldKey(field.name)}:${field.type}`).join(' ')}}`;
 }
 
 function isBroadObjectTypeText(typeText: string | undefined): boolean {
@@ -2089,7 +2093,7 @@ function exclObjectBracketCompletion(
   const inStringMatch = new RegExp(String.raw`\$([A-Za-z_][A-Za-z0-9_]*)${chainPattern}\["([^"]*)$`).exec(before);
   const plainMatch = inStringMatch
     ? null
-    : new RegExp(String.raw`\$([A-Za-z_][A-Za-z0-9_]*)${chainPattern}\[([A-Za-z0-9_]*)$`).exec(before);
+    : new RegExp(String.raw`\$([A-Za-z_][A-Za-z0-9_]*)${chainPattern}\[([\p{L}\p{N}_]*)$`, 'u').exec(before);
   const match = inStringMatch ?? plainMatch;
   if (!match) return null;
   const quoted = Boolean(inStringMatch);
@@ -2098,7 +2102,7 @@ function exclObjectBracketCompletion(
   const prefix = match[3];
   const prefixStart = offset - prefix.length;
   let end = offset;
-  while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end += 1;
+  while (end < text.length && /[\p{L}\p{N}_]/u.test(text[end])) end += 1;
   const fields = exclObjectFieldsForReference(varName, chainText, offset, symbols);
   if (fields.length === 0) return null;
   const items = buildObjectFieldCompletionItems(doc, fields, prefix, prefixStart, end, !quoted);
