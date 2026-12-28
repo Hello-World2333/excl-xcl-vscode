@@ -538,11 +538,14 @@ function inferRequiredModuleType(resolvedPath: string, depth: number): string {
   const returnExpr = extractTopLevelReturnExpr(moduleText);
   if (returnExpr === null) return 'null';
   if (!returnExpr.trim()) return 'null';
+  const moduleSymbols = collectExclSymbols(moduleText, resolvedPath, depth + 1);
   const known = new Map<string, ExclSymbol>();
-  for (const symbol of collectExclSymbols(moduleText, resolvedPath, depth + 1)) {
+  for (const symbol of moduleSymbols) {
     if (!known.has(symbol.name)) known.set(symbol.name, symbol);
   }
-  return inferExclExprType(returnExpr, known, depth + 1, resolvedPath);
+  const inferred = inferExclExprType(returnExpr, known, depth + 1, resolvedPath);
+  const aliases = symbolTypeAliases(moduleSymbols.map((symbol) => ({ symbol })));
+  return expandTypeAliasesText(inferred, aliases);
 }
 
 function inferExclExprType(
@@ -810,6 +813,243 @@ function lineStartsOf(text: string): number[] {
   return starts;
 }
 
+/** 从表达式起点扫描到顶层平衡结束（对象/数组/调用字面量可跨行）。 */
+function scanExclExprEnd(text: string, start: number): number {
+  let i = start;
+  let depth = 0;
+  let inString = false;
+  while (i < text.length) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inString = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) break;
+      depth -= 1;
+      i += 1;
+      if (depth === 0) break;
+      continue;
+    }
+    if (depth === 0 && ch === '\n') break;
+    i += 1;
+  }
+  return i;
+}
+
+/** 解析直接的 `{字段:类型 ...}` 文本，返回保持顺序的字段列表；不是对象类型返回 null。 */
+function parseRawObjectFields(typeText: string | undefined): ObjectFieldInfo[] | null {
+  if (!typeText) return null;
+  const text = stripOuterParens(typeText);
+  if (!text.startsWith('{') || !text.endsWith('}')) return null;
+  let tokens: Token[];
+  try {
+    tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  } catch {
+    return null;
+  }
+  const fields: ObjectFieldInfo[] = [];
+  let i = 1;
+  while (i < tokens.length - 1) {
+    const keyToken = tokens[i];
+    if (keyToken.type !== 'ident' && keyToken.type !== 'string') {
+      i += 1;
+      continue;
+    }
+    const colon = tokens[i + 1];
+    if (!colon || colon.type !== 'punct' || colon.value !== ':') {
+      i += 1;
+      continue;
+    }
+    const typeEnd = scanExclTypeExpr(tokens, i + 2);
+    if (typeEnd < 0) return null;
+    fields.push({
+      name: keyToken.value,
+      type: normalizeTypeDisplay(sliceTokenRange(text, tokens, i + 2, typeEnd)),
+    });
+    i = typeEnd;
+  }
+  return fields;
+}
+
+function serializeObjectFields(fields: ObjectFieldInfo[]): string {
+  return `{${fields.map((field) => `${field.name}:${field.type}`).join(' ')}}`;
+}
+
+function isBroadObjectTypeText(typeText: string | undefined): boolean {
+  const text = typeText?.trim() ?? '';
+  return text === '' || text === 'any' || text === 'object' || text === '{}';
+}
+
+function mergeObjectFieldPath(typeText: string, path: string[], fieldType: string): string {
+  if (path.length === 0) return typeText;
+  let fields = parseRawObjectFields(typeText) ?? [];
+  const [head, ...rest] = path;
+  const index = fields.findIndex((field) => field.name === head);
+  if (index < 0) {
+    const sub = rest.length > 0 ? mergeObjectFieldPath('{}', rest, fieldType) : fieldType;
+    fields.push({ name: head, type: sub });
+  } else {
+    const current = fields[index].type;
+    if (rest.length > 0) {
+      const child = current.startsWith('{') || isBroadObjectTypeText(current) ? current : '{}';
+      fields[index].type = mergeObjectFieldPath(child === 'object' || child === 'any' || child === '' ? '{}' : child, rest, fieldType);
+    } else if (!(fieldType === 'any' && !isBroadObjectTypeText(current))) {
+      fields[index].type = fieldType;
+    }
+  }
+  return serializeObjectFields(fields);
+}
+
+/**
+ * 收集 `$obj.field = ...` / `$obj.a.b = ...` / `$obj["field"] = ...` 形式的后续赋值，
+ * 回填到变量/参数的对象类型中，供 `$obj.` 补全使用。
+ */
+function applyExclFieldAssignments(text: string, symbols: ExclSymbol[], docPath: string | null, inferDepth: number): void {
+  const findTarget = (name: string, offset: number): ExclSymbol | undefined => {
+    let found: ExclSymbol | undefined;
+    for (const symbol of symbols) {
+      if (symbol.name !== name) continue;
+      if (symbol.kind !== 'variable' && symbol.kind !== 'parameter') continue;
+      if (symbol.offset <= offset) found = symbol;
+    }
+    return found;
+  };
+  applyExclFieldAssignmentsCore(text, symbols, findTarget, docPath, inferDepth);
+}
+
+function applyExclFieldAssignmentsCore(
+  text: string,
+  knownSymbols: ExclSymbol[],
+  findTarget: (name: string, offset: number) => ExclSymbol | undefined,
+  docPath: string | null,
+  inferDepth: number,
+): void {
+  let tokens: Token[];
+  try {
+    tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  } catch {
+    return;
+  }
+  if (tokens.length === 0) return;
+  const starts = lineStartsOf(text);
+  const offsets = tokens.map((token) => (starts[token.line - 1] ?? 0) + token.col - 1);
+  const known = new Map<string, ExclSymbol>();
+  for (const symbol of knownSymbols) {
+    if (!known.has(symbol.name)) known.set(symbol.name, symbol);
+  }
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type !== 'ident') continue;
+    let j = i + 1;
+    const path: string[] = [];
+    while (j < tokens.length) {
+      if (isPunctToken(tokens[j], '.') && tokens[j + 1]?.type === 'ident') {
+        path.push(tokens[j + 1].value);
+        j += 2;
+        continue;
+      }
+      if (
+        isPunctToken(tokens[j], '[') &&
+        tokens[j + 1]?.type === 'string' &&
+        isPunctToken(tokens[j + 2], ']')
+      ) {
+        let key = tokens[j + 1].value;
+        try {
+          key = JSON.parse(`"${key}"`) as string;
+        } catch {
+          // 保留原始字符串
+        }
+        path.push(key);
+        j += 3;
+        continue;
+      }
+      break;
+    }
+    if (path.length === 0) continue;
+    const target = findTarget(token.value, offsets[i]);
+    if (!target) continue;
+    if (target.type && !isBroadObjectTypeText(target.type) && !target.type.startsWith('{')) continue;
+
+    let k = j;
+    let explicitFieldType = '';
+    if (isPunctToken(tokens[k], ':')) {
+      const typeEnd = scanExclTypeExpr(tokens, k + 1);
+      if (typeEnd <= k + 1) continue;
+      explicitFieldType = normalizeTypeDisplay(sliceTokenRangeFull(text, tokens, k + 1, typeEnd));
+      k = typeEnd;
+    }
+    if (!isPunctToken(tokens[k], '=') && !isPunctToken(tokens[k], ':=')) continue;
+    let fieldType = explicitFieldType;
+    if (!fieldType) {
+      const rhsStart = offsets[k] + tokenRawLength(tokens[k]);
+      let s = rhsStart;
+      while (s < text.length && (text[s] === ' ' || text[s] === '\t')) s += 1;
+      const rhsEnd = scanExclExprEnd(text, s);
+      const rhsText = text.slice(s, rhsEnd).trim();
+      if (rhsText) {
+        fieldType = inferExclExprType(rhsText, known, Math.min(inferDepth + 1, 6), docPath);
+      }
+    }
+    if (!fieldType) continue;
+    if (fieldType === 'any' && !isBroadObjectTypeText(target.type)) continue;
+    const baseType = isBroadObjectTypeText(target.type) || !target.type ? '{}' : target.type;
+    target.type = mergeObjectFieldPath(baseType, path, fieldType);
+    target.detail = `${target.kind === 'parameter' ? '参数' : '变量'}: ${target.type}`;
+    known.set(target.name, target);
+  }
+}
+
+/** 展开类型文本里的类型别名，用于跨 require 模块保留细粒度对象类型。 */
+function expandTypeAliasesText(
+  typeText: string,
+  aliases: Map<string, string>,
+  seen = new Set<string>(),
+): string {
+  const text = stripOuterParens(typeText);
+  if (!text) return text;
+  if (aliases.has(text) && !seen.has(text)) {
+    const next = new Set(seen);
+    next.add(text);
+    return expandTypeAliasesText(aliases.get(text)!, aliases, next);
+  }
+  let tokens: Token[];
+  try {
+    tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  } catch {
+    return text;
+  }
+  const starts = lineStartsOf(text);
+  let out = '';
+  let last = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type !== 'ident' || !aliases.has(token.value) || seen.has(token.value)) continue;
+    if (isPunctToken(tokens[i + 1], ':')) continue;
+    const start = (starts[token.line - 1] ?? 0) + token.col - 1;
+    const end = start + tokenRawLength(token);
+    const nextSeen = new Set(seen);
+    nextSeen.add(token.value);
+    const replacement = expandTypeAliasesText(aliases.get(token.value)!, aliases, nextSeen);
+    out += text.slice(last, start) + replacement;
+    last = end;
+  }
+  out += text.slice(last);
+  return out.trim();
+}
+
 function collectExclSymbols(text: string, docPath: string | null = null, inferDepth = 0): ExclSymbol[] {
   const symbols: ExclSymbol[] = [];
   const known = new Map<string, ExclSymbol>();
@@ -837,6 +1077,7 @@ function collectExclSymbols(text: string, docPath: string | null = null, inferDe
     if (!known.has(name)) known.set(name, symbol);
     return symbol;
   };
+  const consumedLiteralLines = new Set<number>();
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
     const line = lines[lineIndex];
     const lineNo = lineIndex + 1;
@@ -855,36 +1096,56 @@ function collectExclSymbols(text: string, docPath: string | null = null, inferDe
     }
 
     // 行首的变量/函数声明：name=..., name:=..., name:Type=..., name:Type:=..., name:Type
-    const assign =
-      /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(?::([^=\n]+?))?(:=|=|$)/.exec(line);
-    if (assign && (assign[3] !== undefined || (assign[4] ?? '') !== '')) {
-      const name = assign[2];
-      const nameIndex = line.indexOf(name, assign[1].length);
-      const op = assign[4] ?? '';
-      const explicitType = assign[3] ? normalizeTypeDisplay(assign[3]) : '';
-      const rhs = op === '=' || op === ':=' ? line.slice(assign[0].length) : '';
-      const trimmedRhs = rhs.trimStart();
-      const fnInfo = trimmedRhs.startsWith('fn') ? parseFnLiteralInfo(trimmedRhs) : null;
-      if (fnInfo) {
-        add(
-          name,
-          'function',
-          nameIndex,
-          lineNo,
-          `函数: ${fnInfo.signature}`,
-          { type: 'function', signature: fnInfo.signature },
-        );
-      } else {
-        const inferred = explicitType || (trimmedRhs ? inferExclExprType(rhs, known, inferDepth, docPath) : '');
-        const typeText = inferred || '';
-        add(
-          name,
-          'variable',
-          nameIndex,
-          lineNo,
-          typeText ? `变量: ${typeText}` : '变量',
-          { type: typeText || undefined },
-        );
+    if (!consumedLiteralLines.has(lineIndex)) {
+      const assign =
+        /^(\s*)([A-Za-z_][A-Za-z0-9_]*)(?::([^=\n]+?))?(:=|=|$)/.exec(line);
+      if (assign && (assign[3] !== undefined || (assign[4] ?? '') !== '')) {
+        const name = assign[2];
+        const nameIndex = line.indexOf(name, assign[1].length);
+        const op = assign[4] ?? '';
+        const explicitType = assign[3] ? normalizeTypeDisplay(assign[3]) : '';
+        let rhs = '';
+        if (op === '=' || op === ':=') {
+          const rhsStartAbs = lineStart + assign[0].length;
+          let exprStart = rhsStartAbs;
+          while (exprStart < text.length && (text[exprStart] === ' ' || text[exprStart] === '\t')) exprStart += 1;
+          const exprEnd = scanExclExprEnd(text, exprStart);
+          rhs = text.slice(exprStart, exprEnd);
+          const trimmedForLiteral = rhs.trimStart();
+          if ((trimmedForLiteral.startsWith('{') || trimmedForLiteral.startsWith('[')) && rhs.includes('\n')) {
+            const lastLine = text.slice(0, Math.max(exprStart, exprEnd - 1)).split('\n').length - 1;
+            for (let consumed = lineIndex + 1; consumed <= lastLine; consumed += 1) {
+              consumedLiteralLines.add(consumed);
+            }
+          }
+        }
+        const trimmedRhs = rhs.trimStart();
+        const fnInfo = trimmedRhs.startsWith('fn') ? parseFnLiteralInfo(rhs) : null;
+        if (fnInfo) {
+          add(
+            name,
+            'function',
+            nameIndex,
+            lineNo,
+            `函数: ${fnInfo.signature}`,
+            { type: 'function', signature: fnInfo.signature },
+          );
+        } else {
+          const inferred = trimmedRhs ? inferExclExprType(rhs, known, inferDepth, docPath) : '';
+          let typeText = explicitType || inferred || '';
+          // `object` / `any` / `{}` 过于宽泛时，用初始化字面量推导出的细粒度对象类型。
+          if (explicitType && isBroadObjectTypeText(explicitType) && inferred && !isBroadObjectTypeText(inferred)) {
+            typeText = inferred;
+          }
+          add(
+            name,
+            'variable',
+            nameIndex,
+            lineNo,
+            typeText ? `变量: ${typeText}` : '变量',
+            { type: typeText || undefined },
+          );
+        }
       }
     }
 
@@ -959,6 +1220,7 @@ function collectExclSymbols(text: string, docPath: string | null = null, inferDe
 
     lineStart += line.length + 1;
   }
+  applyExclFieldAssignments(text, symbols, docPath, inferDepth);
   return symbols;
 }
 
@@ -1729,7 +1991,7 @@ function exclObjectPropertyCompletion(
   symbols: { symbol: ExclSymbol; fromInclude?: string }[],
 ): CompletionList | null {
   const before = text.slice(0, offset);
-  const match = /\$([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*)*)\.([A-Za-z0-9_]*)$/.exec(before);
+  const match = /\$([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:\d+|"[^"]*"|'[^']*')\])*)\.([A-Za-z0-9_]*)$/.exec(before);
   if (!match) return null;
   const varName = match[1];
   const chainText = match[2];
@@ -1745,18 +2007,32 @@ function exclObjectPropertyCompletion(
     if (symbol.name !== varName) continue;
     if (fromInclude || symbol.offset <= offset) baseSymbol = symbol;
   }
-  if (!baseSymbol?.type) return { isIncomplete: false, items: [] };
+  if (!baseSymbol?.type) return null;
   const aliases = symbolTypeAliases(symbols);
-  let fields = objectFieldsOfType(baseSymbol.type, aliases);
-  const chain = chainText.split('.').filter(Boolean);
-  for (const segment of chain) {
-    const field = fields.find((candidate) => candidate.name === segment);
-    if (!field) {
-      fields = [];
-      break;
+  let currentType: string | undefined = baseSymbol.type;
+  const segmentRegex = /\.([A-Za-z_][A-Za-z0-9_]*)|\[(\d+|"[^"]*"|'[^']*')\]/g;
+  let segmentMatch: RegExpExecArray | null;
+  while ((segmentMatch = segmentRegex.exec(chainText)) !== null && currentType) {
+    if (segmentMatch[1] !== undefined) {
+      const fields = objectFieldsOfType(currentType, aliases);
+      const field = fields.find((candidate) => candidate.name === segmentMatch![1]);
+      currentType = field?.type;
+    } else if (/^\d+$/.test(segmentMatch[2])) {
+      currentType = arrayElemTypeOf(currentType);
+    } else {
+      const rawKey = segmentMatch[2].slice(1, -1);
+      let key = rawKey;
+      try {
+        key = JSON.parse(`"${rawKey}"`) as string;
+      } catch {
+        // 保留原始键名
+      }
+      const fields = objectFieldsOfType(currentType, aliases);
+      currentType = fields.find((candidate) => candidate.name === key)?.type;
     }
-    fields = objectFieldsOfType(field.type, aliases);
   }
+  const fields = currentType ? objectFieldsOfType(currentType, aliases) : [];
+  if (fields.length === 0) return null;
   const seen = new Set<string>();
   const items: CompletionItem[] = [];
   for (const field of fields) {
@@ -1835,6 +2111,28 @@ function completeExcl(doc: TextDocument, position: Position): CompletionList {
       }
     }
   }
+  // 当前文件里对 #include 变量的后续字段赋值（如 cfg.extra=...）也要补全。
+  applyExclFieldAssignmentsCore(
+    text,
+    symbolEntries.map((entry) => entry.symbol),
+    (name, assignOffset) => {
+      let local: ExclSymbol | undefined;
+      let included: ExclSymbol | undefined;
+      for (const entry of symbolEntries) {
+        const symbol = entry.symbol;
+        if (symbol.name !== name) continue;
+        if (symbol.kind !== 'variable' && symbol.kind !== 'parameter') continue;
+        if (entry.fromInclude === undefined) {
+          if (symbol.offset <= assignOffset) local = symbol;
+        } else {
+          included = symbol;
+        }
+      }
+      return local ?? included;
+    },
+    docPath,
+    0,
+  );
   const dollarCompletion = exclDollarCompletion(doc, text, offset, symbolEntries);
   if (dollarCompletion) return dollarCompletion;
   const propertyCompletion = exclObjectPropertyCompletion(doc, text, offset, symbolEntries);

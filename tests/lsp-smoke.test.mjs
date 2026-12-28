@@ -962,3 +962,157 @@ test('EXCL LSP: object property completion after dot including aliases and neste
     await client.close();
   }
 });
+
+test('EXCL LSP: object property completion covers inferred, object keyword, multiline, assignments and array elements', async () => {
+  const client = await setup();
+  try {
+    const cases = [
+      {
+        name: 'inline inferred',
+        text: ['cfg={host="a" port=1}', 'print($cfg.)', ''].join('\n'),
+        line: 1,
+        char: 'print($cfg.'.length,
+        expected: ['host', 'port'],
+      },
+      {
+        name: 'object keyword',
+        text: ['cfg:object={host="a" port=1}', 'print($cfg.)', ''].join('\n'),
+        line: 1,
+        char: 'print($cfg.'.length,
+        expected: ['host', 'port'],
+      },
+      {
+        name: 'multiline literal',
+        text: ['cfg={', '  host="a"', '  port=1', '}', 'print($cfg.)', ''].join('\n'),
+        line: 4,
+        char: 'print($cfg.'.length,
+        expected: ['host', 'port'],
+      },
+      {
+        name: 'assigned fields',
+        text: ['cfg={}', 'cfg.host="a"', 'cfg.port=1', 'cfg.db={name="x"}', 'print($cfg.)', ''].join('\n'),
+        line: 4,
+        char: 'print($cfg.'.length,
+        expected: ['host', 'port', 'db'],
+      },
+      {
+        name: 'assigned nested field',
+        text: ['cfg={}', 'cfg.db.name="x"', 'print($cfg.db.)', ''].join('\n'),
+        line: 2,
+        char: 'print($cfg.db.'.length,
+        expected: ['name'],
+      },
+      {
+        name: 'array element object',
+        text: ['cfg:{host:string}[]=[{host="a"}]', 'print($cfg[0].)', ''].join('\n'),
+        line: 1,
+        char: 'print($cfg[0].'.length,
+        expected: ['host'],
+      },
+    ];
+    for (const item of cases) {
+      const uri = pathToFileURL(`/tmp/excl-smoke-props-${item.name.replace(/\s+/g, '-')}.excl`).href;
+      const wait = client.waitDiagnostics(uri);
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'excl', version: 1, text: item.text },
+      });
+      await wait;
+      const completion = await client.request('textDocument/completion', {
+        textDocument: { uri },
+        position: { line: item.line, character: item.char },
+      });
+      assert.deepEqual(
+        completion.items.map((entry) => entry.label).sort(),
+        [...item.expected].sort(),
+        `${item.name}: ${JSON.stringify(completion.items.map((entry) => entry.label))}`,
+      );
+    }
+  } finally {
+    await client.close();
+  }
+});
+
+test('EXCL LSP: object property completion stays accurate across #include and require modules', async () => {
+  const client = await setup();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'excl-lsp-props-cross-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'defs.excl'),
+      ['type<{x:number y:number}>("Point")', 'cfg:object={', '  host="localhost"', '  port=8080', '}', ''].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'assigned.excl'),
+      ['cfg={}', 'cfg.host="localhost"', 'cfg.port=8080', ''].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'typedmod.excl'),
+      ['type<{x:number y:number}>("Point")', 'p:Point={x=1 y=2}', 'return(p)', ''].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'nestedmod.excl'),
+      ['type<{x:number y:number}>("Point")', 'p:Point={x=1 y=2}', 'return({point=p title="t"})', ''].join('\n'),
+      'utf8',
+    );
+    const mainPath = path.join(dir, 'main.excl');
+    const uri = pathToFileURL(mainPath).href;
+    let version = 0;
+    const openAndComplete = async (text, line, char) => {
+      version += 1;
+      if (version === 1) {
+        const wait = client.waitDiagnostics(uri);
+        fs.writeFileSync(mainPath, text, 'utf8');
+        client.notify('textDocument/didOpen', {
+          textDocument: { uri, languageId: 'excl', version, text },
+        });
+        await wait;
+      } else {
+        client.notify('textDocument/didChange', {
+          textDocument: { uri, version },
+          contentChanges: [{ text }],
+        });
+      }
+      const completion = await client.request('textDocument/completion', {
+        textDocument: { uri },
+        position: { line, character: char },
+      });
+      return completion.items.map((entry) => entry.label).sort();
+    };
+
+    const includeText = [
+      '#include "defs.excl"',
+      '#include "assigned.excl"',
+      'cfg.extra=true',
+      'print($cfg.)',
+      '',
+    ].join('\n');
+    assert.deepEqual(await openAndComplete(includeText, 3, 'print($cfg.'.length), ['extra', 'host', 'port']);
+
+    const aliasIncludeText = [
+      '#include "defs.excl"',
+      'p:Point={x=1 y=2}',
+      'print($p.)',
+      '',
+    ].join('\n');
+    assert.deepEqual(await openAndComplete(aliasIncludeText, 2, 'print($p.'.length), ['x', 'y']);
+
+    const requireAliasText = [
+      'p=require("typedmod.excl")',
+      'print($p.)',
+      '',
+    ].join('\n');
+    assert.deepEqual(await openAndComplete(requireAliasText, 1, 'print($p.'.length), ['x', 'y']);
+
+    const requireNestedText = [
+      'm=require("nestedmod.excl")',
+      'print($m.point.)',
+      '',
+    ].join('\n');
+    assert.deepEqual(await openAndComplete(requireNestedText, 1, 'print($m.point.'.length), ['x', 'y']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    await client.close();
+  }
+});
