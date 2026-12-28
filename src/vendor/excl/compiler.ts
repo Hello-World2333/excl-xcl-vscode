@@ -132,10 +132,14 @@ export interface ObjectTypeField {
 
 export type TypeNode =
   | { kind: 'prim'; name: PrimitiveName; loc?: SourceLoc }
+  | { kind: 'modifier'; values?: string[]; loc?: SourceLoc }
   | { kind: 'array'; elem: TypeNode; length?: number; loc?: SourceLoc }
   | { kind: 'union'; members: TypeNode[]; loc?: SourceLoc }
   | { kind: 'object'; fields: ObjectTypeField[]; loc?: SourceLoc }
   | { kind: 'alias'; name: string; loc?: SourceLoc };
+
+/** XCL 内建修饰符词（也是裸 modifier 类型的成员集合）。 */
+const MODIFIER_WORDS = ['eq', 'first', 'second', 'spaced', 'tight', 'tighter', 'more', 'less', 'tiny'];
 
 const PRIMITIVES = new Set<string>([
   'number',
@@ -154,7 +158,7 @@ const PRIMITIVES = new Set<string>([
  * ================================================================== */
 
 export type Value =
-  | { kind: 'word'; name: string }
+  | { kind: 'word'; name: string; modifierType?: TypeNode }
   | { kind: 'num'; value: number; raw: string; literal: boolean }
   | { kind: 'str'; value: string; typeCategory?: string }
   | { kind: 'bool'; value: boolean }
@@ -744,7 +748,50 @@ class Parser {
     } else {
       const tok = this.expectIdent();
       const atomLoc = { line: tok.line, col: tok.col, length: this.tokenLength(tok) };
-      if (tok.value === 'Array') {
+      if (tok.value === 'modifier') {
+        if (this.isPunct('<')) {
+          const lt = this.peek();
+          if (!this.areTokensAdjacent(tok, lt)) {
+            throw this.error('modifier<...> 的 < 必须紧贴 modifier', lt);
+          }
+          const ltOpen = this.next();
+          const values: string[] = [];
+          const seen = new Set<string>();
+          while (!this.isEof() && !this.isPunct('>')) {
+            if (this.peek().line > ltOpen.line) break;
+            if (this.isPunct(',')) {
+              throw this.error('modifier<...> 的成员之间用空白分隔，EXCL 不使用逗号', this.peek());
+            }
+            const valueTok = this.peek();
+            if (valueTok.type !== 'ident') {
+              throw this.error('modifier<...> 的成员必须是修饰符词', valueTok);
+            }
+            this.next();
+            if (seen.has(valueTok.value)) {
+              throw this.error(`modifier<...> 的成员重复：${valueTok.value}`, valueTok);
+            }
+            seen.add(valueTok.value);
+            values.push(valueTok.value);
+          }
+          if (values.length === 0) {
+            throw this.error('modifier<...> 至少需要一个修饰符词，例如 modifier<eq first>', ltOpen);
+          }
+          if (!this.isPunct('>')) {
+            this.expectClose(ltOpen, '>');
+          }
+          if (!this.isAdjacentToPrevious()) {
+            throw this.error('modifier<...> 的 > 必须紧贴最后一个修饰符词', this.peek());
+          }
+          const close = this.next();
+          t = {
+            kind: 'modifier',
+            values,
+            loc: { line: tok.line, col: tok.col, length: Math.max(1, close.col + 1 - tok.col) },
+          };
+        } else {
+          t = { kind: 'modifier', loc: atomLoc };
+        }
+      } else if (tok.value === 'Array') {
         if (!this.isPunct('<')) throw this.error('Array 类型缺少泛型参数，应写成 Array<T>（例如 Array<number>）', tok);
         const lt = this.peek();
         if (!this.areTokensAdjacent(tok, lt)) {
@@ -2315,6 +2362,18 @@ export class Compiler {
     const src = this.tryResolve(info.type);
     if (!src) return;
     if (src.kind === 'prim' && src.name === 'any') return;
+    if (exp.kind === 'modifier' && info.literalWord !== undefined) {
+      const allowed = exp.values ?? MODIFIER_WORDS;
+      if (!allowed.includes(info.literalWord)) {
+        const suffix = context ? `（${context}；${info.literalWord} 不是允许的修饰符，可用：${allowed.join(' / ')}）` : `（${info.literalWord} 不是允许的修饰符，可用：${allowed.join(' / ')}）`;
+        this.staticError(
+          `不能将类型 word 赋值给 ${this.displayType(exp)}${suffix}`,
+          expr,
+          file,
+        );
+      }
+      return;
+    }
     if (src.kind === 'union') return;
     if (!this.isAssignable(src, exp)) {
       const suffix = context ? `（${context}）` : '';
@@ -2628,6 +2687,7 @@ export class Compiler {
   ): StaticValue {
     const args = call.args;
     const argInfos = args.map((a) => this.staticInferExpr(a, env, undefined, file));
+    const structuralOr = name === 'or' && this.isStaticXclOrCall(call, argInfos);
     const deferred = new Set([
       'if',
       'while',
@@ -2804,6 +2864,10 @@ export class Compiler {
     if (name === 'not') {
       checkArgc(1, 1);
       return { type: boolType };
+    }
+    if (name === 'or' && structuralOr) {
+      checkArgc(2, 3);
+      return { type: wordType };
     }
     if (['and', 'or', 'xor', 'xnor', 'nand', 'nor'].includes(name)) {
       checkArgc(1, 9999);
@@ -3170,6 +3234,9 @@ export class Compiler {
       return t.name;
     }
     if (t.kind === 'prim') return t.name;
+    if (t.kind === 'modifier') {
+      return t.values ? `modifier<${t.values.join(' ')}>` : 'modifier';
+    }
     if (t.kind === 'union') {
       return t.members.map((m) => this.displayType(m, new Set(seen))).join('|');
     }
@@ -3205,6 +3272,15 @@ export class Compiler {
     if (t.kind === 'prim' && t.name === 'void') return true;
     if (f.kind === 'union') return f.members.every((m) => this.isAssignable(m, t));
     if (t.kind === 'union') return t.members.some((m) => this.isAssignable(f, m));
+    if (f.kind === 'modifier' || t.kind === 'modifier') {
+      if (f.kind === 'modifier' && t.kind === 'prim' && t.name === 'word') return true;
+      if (f.kind === 'modifier' && t.kind === 'modifier') {
+        const fromValues = f.values ?? MODIFIER_WORDS;
+        const toValues = t.values ?? MODIFIER_WORDS;
+        return fromValues.every((value) => toValues.includes(value));
+      }
+      return false;
+    }
     if (f.kind === 'prim' && t.kind === 'prim') return f.name === t.name;
     if (f.kind === 'array' && t.kind === 'array') {
       if (t.length !== undefined) {
@@ -3228,7 +3304,7 @@ export class Compiler {
   valueType(v: Value): TypeNode {
     switch (v.kind) {
       case 'word':
-        return { kind: 'prim', name: 'word' };
+        return v.modifierType ?? { kind: 'prim', name: 'word' };
       case 'num':
         return { kind: 'prim', name: 'number' };
       case 'str':
@@ -3308,6 +3384,16 @@ export class Compiler {
     }
     if (t.kind === 'prim' && t.name === 'word' && v.kind === 'num' && v.literal) {
       return this.numLiteralToWord(v.raw, node);
+    }
+    if (t.kind === 'modifier' && v.kind === 'word' && node && 'kind' in node && (node.kind === 'ident' || node.kind === 'word')) {
+      const allowed = t.values ?? MODIFIER_WORDS;
+      if (!allowed.includes(v.name)) {
+        this.fail(
+          `不能将类型 word 赋值给 ${this.displayType(t)}（${v.name} 不是允许的修饰符，可用：${allowed.join(' / ')}）`,
+          node,
+        );
+      }
+      return { ...v, modifierType: t };
     }
     return v;
   }
@@ -4014,10 +4100,11 @@ export class Compiler {
     if (!expected) return false;
     const t = this.tryResolve(expected);
     if (!t) return false;
+    if (t.kind === 'modifier') return true;
     if (t.kind === 'prim') return t.name === 'word';
     if (t.kind === 'union') return t.members.some((m) => {
       const r = this.tryResolve(m);
-      return !!r && r.kind === 'prim' && r.name === 'word';
+      return !!r && (r.kind === 'modifier' || (r.kind === 'prim' && r.name === 'word'));
     });
     return false;
   }
@@ -4039,6 +4126,48 @@ export class Compiler {
     if (this.expectedPrefersWord(expected)) return true;
     if (this.expectedIsFunction(expected)) return false;
     return !FUNCTION_FIRST_BUILTINS.has(name);
+  }
+
+  private isStaticXclWordish(info: StaticValue, expr: Expr): boolean {
+    if (expr.kind === 'num' || expr.kind === 'word' || info.literalWord !== undefined) return true;
+    const t = this.tryResolve(info.type);
+    if (!t) return false;
+    if (t.kind === 'modifier') return true;
+    if (t.kind === 'prim') return t.name === 'word';
+    return false;
+  }
+
+  private isStaticXclOrCall(call: Extract<Expr, { kind: 'call' }>, argInfos: StaticValue[]): boolean {
+    if (call.args.length < 2 || call.args.length > 3) return false;
+    if (!this.isStaticXclWordish(argInfos[0], call.args[0])) return false;
+    if (!this.isStaticXclWordish(argInfos[1], call.args[1])) return false;
+    if (call.args.length === 3 && !this.isStaticXclWordish(argInfos[2], call.args[2])) return false;
+    return true;
+  }
+
+  private isRuntimeXclWordish(expr: Expr, scope: Scope): boolean {
+    if (expr.kind === 'num' || expr.kind === 'word' || expr.kind === 'ident') return true;
+    if (expr.kind === 'var') {
+      const binding = scope.lookup(expr.name);
+      if (!binding) return false;
+      const t = this.tryResolve(binding.narrowed ?? binding.type);
+      if (!t) return false;
+      if (t.kind === 'modifier') return true;
+      return t.kind === 'prim' && t.name === 'word';
+    }
+    if (expr.kind === 'call' && expr.callee.kind === 'ident') {
+      const n = expr.callee.name;
+      return n === 'line' || n === 'exp' || n === 'toWord' || (BIN_OPS.has(n) && n !== 'or') || UN_OPS.has(n);
+    }
+    return false;
+  }
+
+  private isRuntimeXclOrCall(call: Extract<Expr, { kind: 'call' }>, scope: Scope): boolean {
+    if (call.args.length < 2 || call.args.length > 3) return false;
+    if (!this.isRuntimeXclWordish(call.args[0], scope)) return false;
+    if (!this.isRuntimeXclWordish(call.args[1], scope)) return false;
+    if (call.args.length === 3 && !this.isRuntimeXclWordish(call.args[2], scope)) return false;
+    return true;
   }
 
   evalXclStructuralArg(expr: Expr, scope: Scope): Value[] {
@@ -4440,11 +4569,13 @@ export class Compiler {
     const args = call.args;
     const line = call.line;
     const col = call.col;
+    // `or` 同时是布尔内建函数与 XCL 二元结构函数：操作数都是 word/数字字面量时按 XCL 组装，否则按布尔或。
+    const structuralOr = name === 'or' && this.isRuntimeXclOrCall(call, scope);
     // 惰性 thunk / 需要收集全部多返回值的函数保留原 AST 参数，其余内建函数统一展开多返回值实参。
     const deferArgs =
       name === 'if' || name === 'while' || name === 'try' || name === 'return' ||
       name === 'pack' || name === 'join' ||
-      name === 'and' || name === 'or' || name === 'xor' || name === 'xnor' ||
+      name === 'and' || (name === 'or' && !structuralOr) || name === 'xor' || name === 'xnor' ||
       name === 'nand' || name === 'nor';
     let evalArgs: Value[] | null = null;
     if (!deferArgs) {
@@ -4578,7 +4709,7 @@ export class Compiler {
       return [{ kind: 'bool', value: true }];
     }
 
-    if (name === 'or') {
+    if (name === 'or' && !structuralOr) {
       argcError(1, 9999);
       for (const a of args) {
         if (this.truthy(this.evalExpr(a, scope, undefined))) return [{ kind: 'bool', value: true }];
@@ -5268,7 +5399,7 @@ export class Compiler {
       const effective = binding.narrowed ?? binding.type;
       const resolved = this.tryResolve(effective);
       if (resolved) {
-        if (resolved.kind === 'object') return this.displayType(resolved);
+        if (resolved.kind === 'object' || resolved.kind === 'modifier') return this.displayType(resolved);
         if (
           this.typeParamStack.length > 0 &&
           !(resolved.kind === 'prim' && (resolved.name === 'any' || resolved.name === 'void'))
@@ -5280,6 +5411,7 @@ export class Compiler {
     if (this.typeParamStack.length > 0 && v.kind === 'object' && v.type) {
       return this.displayType(v.type);
     }
+    if (v.kind === 'word' && v.modifierType) return this.displayType(v.modifierType);
     return null;
   }
 
@@ -5288,6 +5420,13 @@ export class Compiler {
     const fromType = this.displayType(this.valueType(v));
     const failCast = (to: string): never => this.fail(`cast 无法将 ${fromType} 强制转换为 ${to}`, node);
 
+    if (t.kind === 'modifier') {
+      if (v.kind === 'word') {
+        const allowed = t.values ?? MODIFIER_WORDS;
+        if (allowed.includes(v.name)) return { ...v, modifierType: t };
+      }
+      return failCast(this.displayType(t));
+    }
     if (t.kind === 'prim') {
       switch (t.name) {
         case 'any':
@@ -5424,7 +5563,7 @@ export class Compiler {
   typeofValue(v: Value): string {
     switch (v.kind) {
       case 'word':
-        return 'word';
+        return v.modifierType ? 'modifier' : 'word';
       case 'num':
         return 'number';
       case 'str':

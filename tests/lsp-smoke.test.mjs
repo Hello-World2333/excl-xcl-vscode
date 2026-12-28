@@ -839,3 +839,54 @@ test('EXCL LSP: input-dependent error() branch is runtime, not an editor static 
     await client.close();
   }
 });
+
+test('EXCL LSP: structural call modifier slot completion', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-smoke-modifier-slot.excl').href;
+    const text = 'lr(me water ';
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const completion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 0, character: text.length },
+    });
+    const labels = completion.items.map((item) => item.label);
+    assert.deepEqual(labels, ['eq', 'first', 'second', 'spaced', 'tight', 'tighter']);
+    assert.ok(completion.items.every((item) => item.textEdit));
+  } finally {
+    await client.close();
+  }
+});
+
+test('EXCL LSP: custom modifier enum parameter completion', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-smoke-modifier-enum.excl').href;
+    const text = [
+      'type<modifier<eq first>>("Mode")',
+      'f=fn(m:Mode { return($m) })',
+      'f(e',
+    ].join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const completion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 2, character: 'f(e'.length },
+    });
+    assert.deepEqual(completion.items.map((item) => item.label), ['eq']);
+    const empty = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 2, character: 'f('.length },
+    });
+    assert.deepEqual(empty.items.map((item) => item.label).sort(), ['eq', 'first']);
+  } finally {
+    await client.close();
+  }
+});

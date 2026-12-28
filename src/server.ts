@@ -196,6 +196,7 @@ const EXCL_TYPES: Record<string, string> = {
   any: '任意类型，与任意类型互相可赋值。',
   function: '函数类型。',
   object: '动态键值对象，字面量 { a="b" }，支持 $o.a / $o["a"]；也支持细粒度对象类型 {a:number b:string}（字段冒号紧贴）。',
+  modifier: 'XCL 修饰符枚举类型：`modifier` 接受全部内建修饰符，`modifier<eq first>` 只接受列出的修饰符词；可配合 type<...> 定义别名。',
   Array: '数组泛型：Array<T> 等价于 T[]。',
 };
 
@@ -1381,6 +1382,190 @@ function collectTopLevelExclSymbols(text: string, docPath: string | null): ExclS
   return symbols.filter((symbol) => symbol.kind !== 'parameter' && depthAt(symbol.offset) === 0);
 }
 
+interface ExclSlotContext {
+  callName: string;
+  allowed: string[];
+  from: number;
+  to: number;
+  prefix: string;
+}
+
+function splitModifierValues(typeText: string): string[] | null {
+  const text = stripOuterParens(typeText);
+  const generic = /^modifier<(.+)>$/.exec(text);
+  if (generic) {
+    const parts = generic[1].trim().split(/\s+/).filter(Boolean);
+    return parts.length > 0 ? [...new Set(parts)] : null;
+  }
+  if (text === 'modifier') return [...MODIFIERS];
+  return null;
+}
+
+function modifierValuesForTypeText(
+  typeText: string | undefined,
+  aliases: Map<string, string>,
+  seen = new Set<string>(),
+): string[] | null {
+  if (!typeText) return null;
+  const text = stripOuterParens(typeText);
+  const direct = splitModifierValues(text);
+  if (direct) return direct;
+  if (text.includes('|')) {
+    // 顶层的联合类型：只有所有成员都是 modifier 枚举时才作为枚举补全。
+    let depth = 0;
+    const parts: string[] = [];
+    let start = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (ch === '(' || ch === '<' || ch === '{' || ch === '[') depth += 1;
+      else if (ch === ')' || ch === '>' || ch === '}' || ch === ']') depth -= 1;
+      else if (ch === '|' && depth === 0) {
+        parts.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+    parts.push(text.slice(start));
+    if (parts.length > 1) {
+      const merged: string[] = [];
+      for (const part of parts) {
+        const values = modifierValuesForTypeText(part, aliases, seen);
+        if (!values) return null;
+        merged.push(...values);
+      }
+      return [...new Set(merged)];
+    }
+  }
+  const alias = aliases.get(text);
+  if (alias !== undefined && !seen.has(text)) {
+    seen.add(text);
+    return modifierValuesForTypeText(alias, aliases, seen);
+  }
+  return null;
+}
+
+/**
+ * 判断光标是否位于 XCL 结构函数的修饰符槽位，或用户函数形参类型为 modifier<...> 的实参槽位。
+ * 只扫描光标之前的完整 token，并把光标所在标识符视为正在输入的前缀。
+ */
+function exclModifierSlotContext(
+  text: string,
+  offset: number,
+  symbols: { symbol: ExclSymbol }[],
+): ExclSlotContext | null {
+  let tokens: Token[];
+  try {
+    tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  } catch {
+    return null;
+  }
+  const starts = lineStartsOf(text);
+  const info = tokens.map((token) => {
+    const start = (starts[token.line - 1] ?? 0) + token.col - 1;
+    const end = start + rawTokenText(token).length;
+    return { token, start, end };
+  });
+  let cursorToken: { token: Token; start: number; end: number } | null = null;
+  const included: typeof info = [];
+  for (const item of info) {
+    if (item.start >= offset) break;
+    if (item.token.type === 'ident' && item.start < offset && offset <= item.end) {
+      if (!cursorToken) cursorToken = item;
+      continue;
+    }
+    included.push(item);
+  }
+  if (cursorToken) {
+    const before = cursorToken.start > 0 ? text[cursorToken.start - 1] : '';
+    const attached = Boolean(before && !/[\s(\[{]/.test(before));
+    if (attached) return null;
+  } else if (offset > 0 && !/[\s(\[{]/.test(text[offset - 1])) {
+    return null;
+  }
+
+  interface Frame {
+    callee?: string;
+    isCall: boolean;
+    structural: boolean;
+    args: number;
+    lastOffset: number | null;
+  }
+  const stack: Frame[] = [];
+  const isOpen = (ch: string): boolean => ch === '(' || ch === '[' || ch === '{';
+  const isClose = (ch: string): boolean => ch === ')' || ch === ']' || ch === '}';
+  let prev: { token: Token; start: number; end: number } | null = null;
+
+  for (const item of included) {
+    const { token, start, end } = item;
+    if (token.type === 'punct' && isClose(token.value)) {
+      stack.pop();
+      const parent = stack.at(-1);
+      if (parent) parent.lastOffset = end;
+      prev = item;
+      continue;
+    }
+    if (token.type === 'punct' && isOpen(token.value)) {
+      const callee =
+        token.value === '(' && prev && prev.token.type === 'ident' && prev.end === start
+          ? prev.token.value
+          : undefined;
+      const parent = stack.at(-1);
+      if (parent && parent.isCall && !callee) {
+        if (parent.lastOffset === null || start > parent.lastOffset) parent.args += 1;
+        parent.lastOffset = end;
+      }
+      stack.push({
+        callee,
+        isCall: Boolean(callee),
+        structural: Boolean(callee && DSL_FUNCTIONS.includes(callee)),
+        args: 0,
+        lastOffset: null,
+      });
+      prev = item;
+      continue;
+    }
+    const top = stack.at(-1);
+    if (top && top.isCall) {
+      if (top.lastOffset === null || start > top.lastOffset) top.args += 1;
+      top.lastOffset = end;
+    }
+    prev = item;
+  }
+
+  const top = stack.at(-1);
+  if (!top || !top.isCall || !top.callee) return null;
+  const prefix = cursorToken ? text.slice(cursorToken.start, offset) : '';
+  const from = cursorToken ? cursorToken.start : offset;
+  const to = cursorToken ? cursorToken.end : offset;
+  const argIndex = top.args;
+
+  const mods = modifiersFor(top.callee);
+  if (top.structural && argIndex === 2 && mods.length > 0) {
+    const allowed = mods.filter((value) => value.startsWith(prefix));
+    if (allowed.length === 0) return null;
+    return { callName: top.callee, allowed, from, to, prefix };
+  }
+
+  const aliases = new Map<string, string>();
+  for (const { symbol } of symbols) {
+    if (symbol.kind !== 'type') continue;
+    const match = /^type<(.+)>$/.exec(symbol.detail.trim());
+    if (match) aliases.set(symbol.name, match[1].trim());
+  }
+  const fnSymbol = symbols.find(
+    ({ symbol }) => symbol.kind === 'function' && symbol.name === top.callee && Boolean(symbol.signature),
+  )?.symbol;
+  if (!fnSymbol?.signature) return null;
+  const fnInfo = parseFnLiteralInfo(fnSymbol.signature);
+  if (!fnInfo) return null;
+  const param = fnInfo.params[argIndex];
+  if (!param) return null;
+  const values = modifierValuesForTypeText(param.typeText, aliases);
+  if (!values) return null;
+  const allowed = values.filter((value) => value.startsWith(prefix));
+  if (allowed.length === 0) return null;
+  return { callName: top.callee, allowed, from, to, prefix };
+}
+
 function completeExcl(doc: TextDocument, position: Position): CompletionList {
   const text = doc.getText();
   const offset = doc.offsetAt(position);
@@ -1437,6 +1622,22 @@ function completeExcl(doc: TextDocument, position: Position): CompletionList {
       }
     }
   }
+  const modifierSlot = exclModifierSlotContext(text, offset, symbolEntries);
+  if (modifierSlot) {
+    const range = Range.create(doc.positionAt(modifierSlot.from), doc.positionAt(modifierSlot.to));
+    const values = modifierSlot.allowed;
+    const items = values.map((value) => ({
+      label: value,
+      kind: CompletionItemKind.EnumMember,
+      detail: `${modifierSlot.callName} 修饰符枚举`,
+      documentation: { kind: MarkupKind.Markdown, value: `修饰符词 \`${value}\`（${modifierSlot.callName}）。` },
+      insertText: value,
+      textEdit: { range, newText: value },
+      sortText: `0_${value}`,
+    }));
+    return { isIncomplete: false, items };
+  }
+
   const seenLocal = new Set<string>();
   for (const { symbol, fromInclude } of symbolEntries) {
     if (seenLocal.has(symbol.name)) continue;
