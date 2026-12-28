@@ -198,12 +198,13 @@ const EXCL_TYPES: Record<string, string> = {
   object: '动态键值对象，字面量 { a="b" }，支持 $o.a / $o["a"]；也支持细粒度对象类型 {a:number b:string}（字段冒号紧贴）。',
   modifier: 'XCL 修饰符枚举类型：`modifier` 接受全部内建修饰符，`modifier<eq first>` 只接受列出的修饰符词；可配合 type<...> 定义别名。',
   Array: '数组泛型：Array<T> 等价于 T[]。',
+  Record: '键值对象泛型：Record<K V>，K 为键类型（string、数字/字符串字面量或其联合），V 为值类型，例如 Record<string number>、Record<"a"|"b" number>。',
 };
 
 const EXCL_KEYWORD_INFO: Record<string, string> = {
-  fn: '函数字面量：`fn(a:number b:number=2 { ... })`；泛型函数写成 `fn<T U>(...)`（类型参数用空白分隔，尖括号紧贴 fn）。',
+  fn: '函数字面量：`fn(a:number b:number=2 { ... })`；泛型函数写成 `fn<T U>(...)`。作为类型时表示函数签名：`fn(number string)->bool`，可变参数写成 `fn(number ...string)->word`。',
   return: '从函数或文件模块返回；文件顶层 return 是模块返回值。',
-  type: '类型别名声明：`type<Array<word[3]>>("MyType")`。',
+  type: '类型别名声明：`type<Body>("Name")`；参数化别名写成 `type<T U>(Body)("Name")`，之后可用 `Name<number string>`。别名可递归引用自身。',
   true: '布尔字面量 true。',
   false: '布尔字面量 false。',
   null: '空值字面量 null。',
@@ -1042,6 +1043,7 @@ function expandTypeAliasesText(
     const token = tokens[i];
     if (token.type !== 'ident' || !aliases.has(token.value) || seen.has(token.value)) continue;
     if (isPunctToken(tokens[i + 1], ':')) continue;
+    if (isPunctToken(tokens[i + 1], '<')) continue;
     const start = (starts[token.line - 1] ?? 0) + token.col - 1;
     const end = start + tokenRawLength(token);
     const nextSeen = new Set(seen);
@@ -1052,6 +1054,98 @@ function expandTypeAliasesText(
   }
   out += text.slice(last);
   return out.trim();
+}
+
+interface TypeAliasDeclOnLine {
+  name: string;
+  nameIndex: number;
+  body: string;
+  endIndex: number;
+}
+
+/** 在单行内扫描 type<Body>("Name") 与 type<T U>(Body)("Name") 别名声明。 */
+function scanTypeAliasDeclsOnLine(line: string): TypeAliasDeclOnLine[] {
+  const result: TypeAliasDeclOnLine[] = [];
+  const findClose = (start: number, open: string, close: string): number => {
+    let depth = 0;
+    for (let i = start; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        i += 1;
+        while (i < line.length && line[i] !== quote) {
+          if (line[i] === '\\') i += 1;
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === open) depth += 1;
+      else if (ch === close) {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  };
+  let pos = 0;
+  while (pos < line.length) {
+    const start = line.indexOf('type<', pos);
+    if (start < 0) break;
+    if (start > 0 && /[A-Za-z0-9_]/.test(line[start - 1])) {
+      pos = start + 5;
+      continue;
+    }
+    // 尖括号内可能嵌套 Record<K V> 等泛型，需要按深度配对。
+    const angleClose = findClose(start + 4, '<', '>');
+    if (angleClose < 0) {
+      pos = start + 5;
+      continue;
+    }
+    let j = angleClose + 1;
+    while (j < line.length && (line[j] === ' ' || line[j] === '\t')) j += 1;
+    if (line[j] !== '(') {
+      pos = angleClose + 1;
+      continue;
+    }
+    const firstClose = findClose(j, '(', ')');
+    if (firstClose < 0) {
+      pos = j + 1;
+      continue;
+    }
+    const insideAngle = line.slice(start + 5, angleClose);
+    const insideFirst = line.slice(j + 1, firstClose);
+    let k = firstClose + 1;
+    while (k < line.length && (line[k] === ' ' || line[k] === '\t')) k += 1;
+    if (line[k] === '(') {
+      // 参数化别名：type<T U>(Body)("Name")
+      const secondClose = findClose(k, '(', ')');
+      if (secondClose < 0) {
+        pos = k + 1;
+        continue;
+      }
+      const nameMatch = /"([^"]+)"/.exec(line.slice(k + 1, secondClose));
+      if (!nameMatch) {
+        pos = secondClose + 1;
+        continue;
+      }
+      const name = nameMatch[1];
+      const nameIndex = k + 1 + nameMatch.index + 1;
+      result.push({ name, nameIndex, body: insideFirst, endIndex: secondClose + 1 });
+      pos = secondClose + 1;
+    } else {
+      // 旧语法：type<Body>("Name")
+      const nameMatch = /"([^"]+)"/.exec(insideFirst);
+      if (!nameMatch) {
+        pos = firstClose + 1;
+        continue;
+      }
+      const name = nameMatch[1];
+      const nameIndex = j + 1 + nameMatch.index + 1;
+      result.push({ name, nameIndex, body: insideAngle, endIndex: firstClose + 1 });
+      pos = firstClose + 1;
+    }
+  }
+  return result;
 }
 
 function collectExclSymbols(text: string, docPath: string | null = null, inferDepth = 0): ExclSymbol[] {
@@ -1091,12 +1185,8 @@ function collectExclSymbols(text: string, docPath: string | null = null, inferDe
       add(macro[2], 'macro', macro[1].length, lineNo, '宏');
     }
 
-    const typeAlias = /\btype<(.+?)>\s*\(\s*"([^"]+)"\s*\)/g;
-    let typeMatch: RegExpExecArray | null;
-    while ((typeMatch = typeAlias.exec(line)) !== null) {
-      const name = typeMatch[2];
-      const nameIndex = line.indexOf(`"${name}"`, typeMatch.index) + 1;
-      add(name, 'type', nameIndex, lineNo, `type<${typeMatch[1].trim()}>`);
+    for (const aliasDecl of scanTypeAliasDeclsOnLine(line)) {
+      add(aliasDecl.name, 'type', aliasDecl.nameIndex, lineNo, `type<${aliasDecl.body.trim()}>`);
     }
 
     // 行首的变量/函数声明：name=..., name:=..., name:Type=..., name:Type:=..., name:Type
@@ -1863,8 +1953,53 @@ function resolveAliasTypeText(
   if (aliases.has(text) && !seen.has(text)) {
     seen.add(text);
     text = resolveAliasTypeText(aliases.get(text)!, aliases, seen);
+    return text;
+  }
+  const generic = /^([A-Za-z_][A-Za-z0-9_]*)<(.*)>$/.exec(text);
+  if (generic && aliases.has(generic[1]) && !seen.has(generic[1])) {
+    seen.add(generic[1]);
+    text = resolveAliasTypeText(aliases.get(generic[1])!, aliases, seen);
   }
   return text;
+}
+
+/** 解析 Record<K V> 的键类型为字符串字面量时的固定键集合，用于 `$r.` 补全。 */
+function recordLiteralFieldsOfType(text: string): ObjectFieldInfo[] {
+  const m = /^Record<([\s\S]*)>$/.exec(text.trim());
+  if (!m) return [];
+  const inner = m[1].trim();
+  let depth = 0;
+  let splitAt = -1;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      while (i < inner.length && inner[i] !== quote) {
+        if (inner[i] === '\\') i += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '<' || ch === '(' || ch === '{' || ch === '[') depth += 1;
+    else if (ch === '>' || ch === ')' || ch === '}' || ch === ']') depth -= 1;
+    else if ((ch === ' ' || ch === '\t') && depth === 0) {
+      splitAt = i;
+      break;
+    }
+  }
+  if (splitAt < 0) return [];
+  const keyText = inner.slice(0, splitAt).trim();
+  const valueText = inner.slice(splitAt + 1).trim();
+  if (!valueText) return [];
+  const keys: string[] = [];
+  for (const part of splitTopLevelUnionMembers(keyText)) {
+    const lit = /^"([^"]*)"$/.exec(part.trim());
+    if (!lit) return [];
+    keys.push(lit[1]);
+  }
+  if (keys.length === 0) return [];
+  return keys.map((name) => ({ name, type: normalizeTypeDisplay(valueText) }));
 }
 
 function objectFieldsOfType(
@@ -1889,6 +2024,8 @@ function objectFieldsOfType(
       }
     }
   }
+  const recordFields = recordLiteralFieldsOfType(text);
+  if (recordFields.length > 0) return recordFields;
   if (!text.startsWith('{') || !text.endsWith('}')) return [];
   let tokens: Token[];
   try {
@@ -3001,15 +3138,44 @@ function scanExclTypeAtom(tokens: Token[], start: number): number {
     }
     if (!isPunctToken(tokens[i], '}')) return -1;
     i += 1;
-  } else if (tok.type === 'ident') {
+  } else if (tok.type === 'number' || tok.type === 'string') {
     i += 1;
-    if (isPunctToken(tokens[i], '<')) {
+  } else if (isPunctToken(tok, '-') && tokens[i + 1]?.type === 'number' && tokensAdjacent(tok, tokens[i + 1])) {
+    i += 2;
+  } else if (tok.type === 'ident') {
+    if (
+      tok.value === 'fn' &&
+      isPunctToken(tokens[i + 1], '(') &&
+      tokensAdjacent(tok, tokens[i + 1])
+    ) {
+      // 函数签名类型：fn(number string)->bool、fn(number ...string)->word
+      i += 2;
+      while (i < tokens.length && !isPunctToken(tokens[i], ')')) {
+        if (isPunctToken(tokens[i], '...')) i += 1;
+        const param = scanExclTypeExpr(tokens, i);
+        if (param <= i) return -1;
+        i = param;
+      }
+      if (!isPunctToken(tokens[i], ')')) return -1;
       i += 1;
-      const inner = scanExclTypeExpr(tokens, i);
-      if (inner < 0) return -1;
-      i = inner;
-      if (isPunctToken(tokens[i], '>')) i += 1;
-      else return -1;
+      if (!(isPunctToken(tokens[i], '-') && isPunctToken(tokens[i + 1], '>'))) return -1;
+      i += 2;
+      const ret = scanExclTypeExpr(tokens, i);
+      if (ret <= i) return -1;
+      i = ret;
+    } else {
+      i += 1;
+      if (isPunctToken(tokens[i], '<')) {
+        i += 1;
+        // 支持单参数与多参数泛型：Array<T>、Record<K V>、List<number string>
+        while (i < tokens.length && !isPunctToken(tokens[i], '>')) {
+          const inner = scanExclTypeExpr(tokens, i);
+          if (inner <= i) return -1;
+          i = inner;
+        }
+        if (isPunctToken(tokens[i], '>')) i += 1;
+        else return -1;
+      }
     }
   } else {
     return -1;
@@ -3046,6 +3212,7 @@ function skipGenericArgs(tokens: Token[], start: number): number {
   for (let j = start; j < tokens.length; j += 1) {
     if (isPunctToken(tokens[j], '<')) depth += 1;
     else if (isPunctToken(tokens[j], '>')) {
+      if (isPunctToken(tokens[j - 1], '-')) continue; // 函数类型的 -> 不是泛型右尖括号
       depth -= 1;
       if (depth === 0) return j + 1;
     } else if (isPunctToken(tokens[j], ';')) {
@@ -3053,6 +3220,13 @@ function skipGenericArgs(tokens: Token[], start: number): number {
     }
   }
   return -1;
+}
+
+function markExclTypeTokens(tokens: Token[], start: number, end: number, target: Set<number>): void {
+  for (let k = start; k < end; k += 1) {
+    const t = tokens[k];
+    if (t.type === 'ident' || t.type === 'number' || t.type === 'string') target.add(k);
+  }
 }
 
 function isGenericCallHead(tokens: Token[], index: number): boolean {
@@ -3123,9 +3297,7 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
       if (!tightDeclarationColon) continue;
       const end = scanExclTypeExpr(tokens, i + 1);
       if (end > i + 1) {
-        for (let k = i + 1; k < end; k += 1) {
-          if (tokens[k].type === 'ident') typeIndices.add(k);
-        }
+        markExclTypeTokens(tokens, i + 1, end, typeIndices);
         i = end - 1;
       }
     } else if (
@@ -3135,12 +3307,54 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
       tokensAdjacent(tok, tokens[i + 1])
     ) {
       keywordTypeIndices.add(i);
-      const end = scanExclTypeExpr(tokens, i + 2);
-      if (end > i + 2) {
-        for (let k = i + 2; k < end; k += 1) {
-          if (tokens[k].type === 'ident') typeIndices.add(k);
+      const angleEnd = skipGenericArgs(tokens, i + 1);
+      if (angleEnd > 0) {
+        const openParen = angleEnd;
+        let closeParen = -1;
+        if (isPunctToken(tokens[openParen], '(')) {
+          // 找到与第一个 ( 配对的 )
+          let depth = 0;
+          for (let k = openParen; k < tokens.length; k += 1) {
+            if (isPunctToken(tokens[k], '(')) depth += 1;
+            else if (isPunctToken(tokens[k], ')')) {
+              depth -= 1;
+              if (depth === 0) {
+                closeParen = k;
+                break;
+              }
+            }
+          }
         }
-        i = Math.max(i, end - 1);
+        const afterFirst = closeParen + 1;
+        if (closeParen > openParen && isPunctToken(tokens[afterFirst], '(') && tokensAdjacent(tokens[closeParen], tokens[afterFirst])) {
+          // 参数化别名：type<T U>(Body)("Name")
+          markExclTypeTokens(tokens, i + 2, angleEnd - 1, typeIndices);
+          const bodyStart = openParen + 1;
+          const bodyEnd = scanExclTypeExpr(tokens, bodyStart);
+          if (bodyEnd > bodyStart) {
+            markExclTypeTokens(tokens, bodyStart, bodyEnd, typeIndices);
+          }
+          let depth = 0;
+          let secondClose = -1;
+          for (let k = afterFirst; k < tokens.length; k += 1) {
+            if (isPunctToken(tokens[k], '(')) depth += 1;
+            else if (isPunctToken(tokens[k], ')')) {
+              depth -= 1;
+              if (depth === 0) {
+                secondClose = k;
+                break;
+              }
+            }
+          }
+          i = Math.max(i, secondClose > 0 ? secondClose : closeParen);
+        } else {
+          // 旧语法：type<Body>("Name")
+          const end = scanExclTypeExpr(tokens, i + 2);
+          if (end > i + 2) {
+            markExclTypeTokens(tokens, i + 2, end, typeIndices);
+            i = Math.max(i, closeParen > 0 ? closeParen : end - 1);
+          }
+        }
       }
     } else if (
       tok.type === 'ident' &&
@@ -3150,9 +3364,7 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
     ) {
       const end = skipGenericArgs(tokens, i + 1);
       if (end > 0) {
-        for (let k = i + 2; k < end - 1; k += 1) {
-          if (tokens[k].type === 'ident') typeIndices.add(k);
-        }
+        markExclTypeTokens(tokens, i + 2, end - 1, typeIndices);
       }
     }
   }
@@ -3255,6 +3467,12 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
         word: multiMacro.key,
       });
       i += multiMacro.keyTokens.length - 1;
+      continue;
+    }
+    if ((tok.type === 'number' || tok.type === 'string') && typeIndices.has(i)) {
+      const start = tokenOffset(tok);
+      const raw = tok.type === 'string' ? `"${tok.value}"` : tokenText(tok);
+      result.push({ line: tok.line - 1, character: tok.col - 1, length: tokenText(tok).length, kind: 'type', start, end: start + tokenText(tok).length, word: raw });
       continue;
     }
     if (tok.type !== 'ident') continue;

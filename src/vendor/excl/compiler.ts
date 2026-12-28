@@ -130,13 +130,26 @@ export interface ObjectTypeField {
   loc?: SourceLoc;
 }
 
+export interface TypeFnParam {
+  type: TypeNode;
+  variadic?: boolean;
+}
+
 export type TypeNode =
   | { kind: 'prim'; name: PrimitiveName; loc?: SourceLoc }
   | { kind: 'modifier'; values?: string[]; loc?: SourceLoc }
+  | { kind: 'literal'; valueType: 'number' | 'string' | 'bool'; value: number | string | boolean; raw?: string; loc?: SourceLoc }
   | { kind: 'array'; elem: TypeNode; length?: number; loc?: SourceLoc }
   | { kind: 'union'; members: TypeNode[]; loc?: SourceLoc }
   | { kind: 'object'; fields: ObjectTypeField[]; loc?: SourceLoc }
-  | { kind: 'alias'; name: string; loc?: SourceLoc };
+  | { kind: 'fn'; params: TypeFnParam[]; ret: TypeNode; loc?: SourceLoc }
+  | { kind: 'record'; key: TypeNode; value: TypeNode; loc?: SourceLoc }
+  | { kind: 'alias'; name: string; args?: TypeNode[]; loc?: SourceLoc };
+
+export interface TypeAliasDef {
+  params: string[];
+  body: TypeNode;
+}
 
 /** XCL 内建修饰符词（也是裸 modifier 类型的成员集合）。 */
 const MODIFIER_WORDS = ['eq', 'first', 'second', 'spaced', 'tight', 'tighter', 'more', 'less', 'tiny'];
@@ -164,7 +177,7 @@ export type Value =
   | { kind: 'bool'; value: boolean }
   | { kind: 'null' }
   | { kind: 'array'; items: Value[]; elemType: TypeNode; fixedLen?: number }
-  | { kind: 'fn'; params: Param[]; typeParams?: string[]; body: Stmt[]; closure: Scope; debugName?: string; sourcePath?: string; typeBindings?: Map<string, TypeNode> }
+  | { kind: 'fn'; params: Param[]; typeParams?: string[]; body: Stmt[]; closure: Scope; debugName?: string; sourcePath?: string; typeBindings?: Map<string, TypeNode>; exprNode?: Extract<Expr, { kind: 'fn' }> }
   | { kind: 'builtin'; name: string }
   | { kind: 'object'; entries: Map<string, Value>; type?: TypeNode }
   | { kind: 'multi'; items: Value[] };
@@ -203,7 +216,7 @@ export type Expr =
   | { kind: 'call'; callee: Expr; args: Expr[]; typeArgs?: TypeNode[]; line: number; length?: number; col: number }
   | { kind: 'index'; target: Expr; index: Expr; line: number; length?: number; col: number }
   | { kind: 'fn'; params: Param[]; typeParams?: string[]; body: Stmt[]; line: number; length?: number; col: number }
-  | { kind: 'typedecl'; typeExpr: TypeNode; name: string; line: number; length?: number; col: number };
+  | { kind: 'typedecl'; typeExpr: TypeNode; name: string; typeParams?: string[]; line: number; length?: number; col: number };
 
 export type Stmt =
   | {
@@ -745,10 +758,34 @@ class Parser {
               : this.tokenLength(open),
         },
       };
+    } else if (startTok.type === 'number') {
+      const tok = this.next();
+      t = {
+        kind: 'literal',
+        valueType: 'number',
+        value: tok.num ?? Number(tok.value),
+        raw: tok.value,
+        loc: { line: tok.line, col: tok.col, length: this.tokenLength(tok) },
+      };
+    } else if (startTok.type === 'string') {
+      const tok = this.next();
+      t = {
+        kind: 'literal',
+        valueType: 'string',
+        value: tok.value,
+        loc: { line: tok.line, col: tok.col, length: this.tokenLength(tok) },
+      };
     } else {
       const tok = this.expectIdent();
       const atomLoc = { line: tok.line, col: tok.col, length: this.tokenLength(tok) };
-      if (tok.value === 'modifier') {
+      if (tok.value === 'true' || tok.value === 'false') {
+        t = {
+          kind: 'literal',
+          valueType: 'bool',
+          value: tok.value === 'true',
+          loc: atomLoc,
+        };
+      } else if (tok.value === 'modifier') {
         if (this.isPunct('<')) {
           const lt = this.peek();
           if (!this.areTokensAdjacent(tok, lt)) {
@@ -813,8 +850,146 @@ class Parser {
         }
         const close = this.next();
         t = { kind: 'array', elem, loc: { line: tok.line, col: tok.col, length: Math.max(1, close.col + 1 - tok.col) } };
+      } else if (tok.value === 'Record') {
+        if (!this.isPunct('<')) {
+          throw this.error('Record 类型缺少泛型参数，应写成 Record<K V>（例如 Record<string number>）', tok);
+        }
+        const lt = this.peek();
+        if (!this.areTokensAdjacent(tok, lt)) {
+          throw this.error('Record<K V> 的 < 必须紧贴 Record', lt);
+        }
+        const ltOpen = this.next();
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('Record<K V> 的泛型参数必须紧贴 <', this.peek());
+        }
+        const args: TypeNode[] = [];
+        while (!this.isEof() && !this.isPunct('>')) {
+          if (this.isPunct(',')) {
+            throw this.error('Record<K V> 的类型参数之间用空白分隔，EXCL 不使用逗号', this.peek());
+          }
+          if (this.peek().line > ltOpen.line) break;
+          args.push(this.parseType());
+          if (args.length > 2) {
+            throw this.error('Record<K V> 需要恰好两个类型参数（键类型和值类型）', this.peek());
+          }
+        }
+        if (args.length !== 2) {
+          throw this.error('Record<K V> 需要恰好两个类型参数（键类型和值类型）', ltOpen);
+        }
+        if (!this.isPunct('>')) {
+          if (this.isEof() || this.peek().line > ltOpen.line) this.expectClose(ltOpen, '>');
+          throw this.error('Record<K V> 缺少紧贴类型参数的 >', this.peek());
+        }
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error('Record<K V> 的 > 必须紧贴最后一个类型参数', this.peek());
+        }
+        const close = this.next();
+        t = {
+          kind: 'record',
+          key: args[0],
+          value: args[1],
+          loc: { line: tok.line, col: tok.col, length: Math.max(1, close.col + 1 - tok.col) },
+        };
+      } else if (tok.value === 'fn' && this.isPunct('(')) {
+        const openTok = this.peek();
+        if (!this.areTokensAdjacent(tok, openTok)) {
+          throw this.error('函数类型的 ( 必须紧贴 fn，例如 fn(number)->bool', openTok);
+        }
+        this.next();
+        const params: TypeFnParam[] = [];
+        let sawVariadic = false;
+        while (!this.isEof() && !this.isPunct(')')) {
+          if (this.isPunct(',')) {
+            throw this.error('函数类型的参数之间用空白分隔，EXCL 不使用逗号', this.peek());
+          }
+          if (sawVariadic) {
+            throw this.error('函数类型的可变参数必须位于参数列表末尾', this.peek());
+          }
+          if (this.isPunct('...')) {
+            const dots = this.next();
+            const typeTok = this.peek();
+            if (!this.areTokensAdjacent(dots, typeTok)) {
+              throw this.error('函数类型可变参数 ... 后必须紧贴参数类型', typeTok);
+            }
+            const pt = this.parseType();
+            params.push({ type: pt, variadic: true });
+            sawVariadic = true;
+            continue;
+          }
+          const pt = this.parseType();
+          params.push({ type: pt });
+        }
+        if (!this.isPunct(')')) this.expectClose(openTok, ')');
+        if (params.length > 0 && !this.isAdjacentToPrevious()) {
+          throw this.error('函数类型的 ) 必须紧贴最后一个参数类型', this.peek());
+        }
+        this.next(); // )
+        const dash = this.peek();
+        if (!(dash.type === 'punct' && dash.value === '-') || !this.isAdjacentToPrevious()) {
+          throw this.error('函数类型缺少紧贴的 ->，例如 fn(number)->bool', dash);
+        }
+        this.next();
+        const gt = this.peek();
+        if (!(gt.type === 'punct' && gt.value === '>') || !this.areTokensAdjacent(dash, gt)) {
+          throw this.error('函数类型的 -> 中 > 必须紧贴 -', gt);
+        }
+        this.next();
+        const retStart = this.peek();
+        if (this.isEof() || !this.areTokensAdjacent(gt, retStart)) {
+          throw this.error('函数类型的 -> 后必须紧贴返回类型', retStart);
+        }
+        const ret = this.parseType();
+        const retEnd = this.tokens[Math.max(0, this.i - 1)] ?? gt;
+        t = {
+          kind: 'fn',
+          params,
+          ret,
+          loc: {
+            line: tok.line,
+            col: tok.col,
+            length:
+              retEnd.line === tok.line
+                ? Math.max(1, retEnd.col + this.tokenLength(retEnd) - tok.col)
+                : this.tokenLength(tok),
+          },
+        };
       } else if (this.isPunct('<')) {
-        throw this.error(`未知泛型类型：${tok.value}`, tok);
+        if (PRIMITIVES.has(tok.value) || tok.value === 'object') {
+          throw this.error(`未知泛型类型：${tok.value}`, tok);
+        }
+        const lt = this.peek();
+        if (!this.areTokensAdjacent(tok, lt)) {
+          throw this.error(`${tok.value}<...> 的 < 必须紧贴类型名`, lt);
+        }
+        const ltOpen = this.next();
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error(`${tok.value}<...> 的类型实参必须紧贴 <`, this.peek());
+        }
+        const args: TypeNode[] = [];
+        while (!this.isEof() && !this.isPunct('>')) {
+          if (this.isPunct(',')) {
+            throw this.error('泛型类型实参之间用空白分隔，EXCL 不使用逗号', this.peek());
+          }
+          if (this.peek().line > ltOpen.line) break;
+          args.push(this.parseType());
+        }
+        if (args.length === 0) {
+          throw this.error(`${tok.value}<...> 至少需要一个类型实参`, ltOpen);
+        }
+        if (!this.isPunct('>')) {
+          if (this.isEof() || this.peek().line > ltOpen.line) this.expectClose(ltOpen, '>');
+          throw this.error(`${tok.value}<...> 缺少紧贴类型实参的 >`, this.peek());
+        }
+        if (!this.isAdjacentToPrevious()) {
+          throw this.error(`${tok.value}<...> 的 > 必须紧贴最后一个类型实参`, this.peek());
+        }
+        const close = this.next();
+        t = {
+          kind: 'alias',
+          name: tok.value,
+          args,
+          loc: { line: tok.line, col: tok.col, length: Math.max(1, close.col + 1 - tok.col) },
+        };
       } else if (PRIMITIVES.has(tok.value)) {
         t = { kind: 'prim', name: tok.value as PrimitiveName, loc: atomLoc };
       } else {
@@ -1204,7 +1379,7 @@ class Parser {
       throw this.error('类型参数必须紧贴 <', this.peek());
     }
     if (this.isPunct('>')) {
-      throw this.error('泛型函数的类型参数列表不能为空', this.peek());
+      throw this.error('类型参数列表不能为空', this.peek());
     }
     const names: string[] = [];
     const seen = new Set<string>();
@@ -1230,7 +1405,7 @@ class Parser {
       names.push(tok.value);
     }
     if (names.length === 0) {
-      throw this.error('泛型函数的类型参数列表不能为空', this.peek());
+      throw this.error('类型参数列表不能为空', this.peek());
     }
     if (!this.isPunct('>')) {
       if (this.isEof() || this.peek().line > open.line) this.expectClose(open, '>');
@@ -1334,43 +1509,142 @@ class Parser {
     return { kind: 'fn', params, typeParams, body, ...this.nodeSpan(start, close) };
   }
 
+  /** 查找与 `ltIndex` 处 `<` 配对的 `>`，忽略函数类型箭头 `->` 中的 `>`。 */
+  findMatchingTypeAngle(ltIndex: number): number {
+    let depth = 0;
+    for (let j = ltIndex; j < this.tokens.length; j++) {
+      const tok = this.tokens[j];
+      if (tok.type === 'eof') return -1;
+      if (tok.type === 'punct' && tok.value === '<') {
+        depth++;
+      } else if (tok.type === 'punct' && tok.value === '>') {
+        const prev = this.tokens[j - 1];
+        if (prev && prev.type === 'punct' && prev.value === '-' && this.areTokensAdjacent(prev, tok)) {
+          continue;
+        }
+        depth--;
+        if (depth === 0) return j;
+      }
+    }
+    return -1;
+  }
+
+  /** 区分 `type<Type>("Name")` 与 `type<T U>(Type)("Name")`。 */
+  looksLikeGenericTypeDecl(ltIndex: number): boolean {
+    const closeAngle = this.findMatchingTypeAngle(ltIndex);
+    if (closeAngle < 0) return false;
+    const openParen = this.tokens[closeAngle + 1];
+    if (!openParen || openParen.type !== 'punct' || openParen.value !== '(') return false;
+    if (!this.areTokensAdjacent(this.tokens[closeAngle], openParen)) return false;
+    let depth = 0;
+    let closeParen = -1;
+    for (let j = closeAngle + 1; j < this.tokens.length; j++) {
+      const tok = this.tokens[j];
+      if (tok.type === 'eof') break;
+      if (tok.type === 'punct' && tok.value === '(') depth++;
+      else if (tok.type === 'punct' && tok.value === ')') {
+        depth--;
+        if (depth === 0) {
+          closeParen = j;
+          break;
+        }
+      }
+    }
+    if (closeParen < 0) return false;
+    const maybeNameOpen = this.tokens[closeParen + 1];
+    return Boolean(
+      maybeNameOpen &&
+      maybeNameOpen.type === 'punct' &&
+      maybeNameOpen.value === '(' &&
+      this.areTokensAdjacent(this.tokens[closeParen], maybeNameOpen),
+    );
+  }
+
   parseTypeDeclExpr(): Expr {
     const start = this.next(); // type
     if (!this.isPunct('<') || !this.isAdjacentToPrevious()) {
       throw this.error('type<...> 的 < 必须紧贴 type', this.peek());
     }
-    const openType = this.next();
-    if (!this.isAdjacentToPrevious()) {
-      throw this.error('类型表达式必须紧贴 <', this.peek());
+    const ltIndex = this.i;
+    const generic = this.looksLikeGenericTypeDecl(ltIndex);
+    let typeParams: string[] | undefined;
+    let typeExpr: TypeNode;
+    let typeName = '';
+    let endTok: Token;
+    if (generic) {
+      typeParams = this.parseTypeParamList();
+      if (!this.isPunct('(') || !this.isAdjacentToPrevious()) {
+        throw this.error('泛型 type 声明的 ( 必须紧贴 >', this.peek());
+      }
+      const openType = this.next();
+      const typeStart = this.peek();
+      if (!this.areTokensAdjacent(openType, typeStart)) {
+        throw this.error('泛型 type 声明的类型表达式必须紧贴 (', typeStart);
+      }
+      typeExpr = this.parseType();
+      if (!this.isPunct(')')) {
+        this.expectClose(openType, ')');
+      }
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('泛型 type 声明的 ) 必须紧贴类型表达式', this.peek());
+      }
+      const closeType = this.next();
+      if (!this.isPunct('(') || !this.isAdjacentToPrevious()) {
+        throw this.error('泛型 type 声明的类型名必须紧跟 (..."Name" 且 ( 紧贴 )', this.peek());
+      }
+      const openName = this.next();
+      const nameTok = this.peek();
+      if (nameTok.type !== 'string') throw this.error('type 声明需要字符串类型名', nameTok);
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('type 声明的类型名必须紧贴 (', nameTok);
+      }
+      this.next();
+      typeName = nameTok.value;
+      if (!this.isPunct(')')) {
+        this.expectClose(openName, ')');
+      }
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('type 声明的 ) 必须紧贴类型名', this.peek());
+      }
+      endTok = this.expectClose(openName, ')');
+      void closeType;
+    } else {
+      this.next(); // <
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('类型表达式必须紧贴 <', this.peek());
+      }
+      typeExpr = this.parseType();
+      const openType = this.tokens[ltIndex];
+      if (!this.isPunct('>')) {
+        if (this.isEof() || this.peek().line > openType.line) this.expectClose(openType, '>');
+        throw this.error('type<...> 的 > 必须紧贴类型表达式', this.peek());
+      }
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('type<...> 的 > 必须紧贴类型表达式', this.peek());
+      }
+      this.expectClose(openType, '>');
+      if (!this.isPunct('(') || !this.isAdjacentToPrevious()) {
+        throw this.error('type 声明的 ( 必须紧贴 >', this.peek());
+      }
+      const openName = this.next();
+      const nameTok = this.peek();
+      if (nameTok.type !== 'string') throw this.error('type 声明需要字符串类型名', nameTok);
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('type 声明的类型名必须紧贴 (', nameTok);
+      }
+      this.next();
+      typeName = nameTok.value;
+      if (!this.isPunct(')')) {
+        this.expectClose(openName, ')');
+      }
+      if (!this.isAdjacentToPrevious()) {
+        throw this.error('type 声明的 ) 必须紧贴类型名', this.peek());
+      }
+      endTok = this.expectClose(openName, ')');
     }
-    const typeExpr = this.parseType();
-    if (!this.isPunct('>')) {
-      if (this.isEof() || this.peek().line > openType.line) this.expectClose(openType, '>');
-      throw this.error('type<...> 的 > 必须紧贴类型表达式', this.peek());
-    }
-    if (!this.isAdjacentToPrevious()) {
-      throw this.error('type<...> 的 > 必须紧贴类型表达式', this.peek());
-    }
-    this.expectClose(openType, '>');
-    if (!this.isPunct('(') || !this.isAdjacentToPrevious()) {
-      throw this.error('type 声明的 ( 必须紧贴 >', this.peek());
-    }
-    const openName = this.next();
-    const nameTok = this.peek();
-    if (nameTok.type !== 'string') throw this.error('type 声明需要字符串类型名', nameTok);
-    if (!this.isAdjacentToPrevious()) {
-      throw this.error('type 声明的类型名必须紧贴 (', nameTok);
-    }
-    this.next();
-    if (!this.isPunct(')')) {
-      this.expectClose(openName, ')');
-    }
-    if (!this.isAdjacentToPrevious()) {
-      throw this.error('type 声明的 ) 必须紧贴类型名', this.peek());
-    }
-    const endTok = this.expectClose(openName, ')');
-    return { kind: 'typedecl', typeExpr, name: nameTok.value, ...this.nodeSpan(start, endTok) };
+    return { kind: 'typedecl', typeExpr, name: typeName, typeParams, ...this.nodeSpan(start, endTok) };
   }
+
 }
 
 /* ================================================================== *
@@ -1485,6 +1759,7 @@ interface StaticValue {
   literalWord?: string;
   literalStr?: string;
   literalNumRaw?: string;
+  literalBool?: boolean;
 }
 
 /** 这些内建函数没有对应的常用 XCL 词，裸写时仍默认作为可调用函数值（如 r=return、p=print）。 */
@@ -1588,7 +1863,7 @@ function createInputState(text: string | undefined): InputState {
 
 export class Compiler {
   diagnostics: Diagnostic[] = [];
-  aliases = new Map<string, TypeNode>();
+  aliases = new Map<string, TypeAliasDef>();
   prints: string[] = [];
   output: OutputItem[] = [];
   outputGroups: OutputItem[][] = [[]];
@@ -1605,8 +1880,10 @@ export class Compiler {
   /** 泛型函数调用期间的类型参数绑定栈；内层覆盖外层。 */
   typeParamStack: Map<string, TypeNode>[] = [];
   /** 编译期静态检查：记录所有出现过的函数字面量，用于对未调用函数也报告内部错误。 */
-  private functionRecords: { expr: Extract<Expr, { kind: 'fn' }>; closure: Scope; sourcePath: string | null; typeBindings?: Map<string, TypeNode> }[] = [];
+  private functionRecords: { expr: Extract<Expr, { kind: 'fn' }>; closure: Scope; sourcePath: string | null; typeBindings?: Map<string, TypeNode>; expectedFnType?: TypeNode }[] = [];
   private staticCheckedFns = new WeakSet<object>();
+  private staticCheckedFnSignatures = new WeakMap<object, Set<string>>();
+  private staticExpectedReturnStack: TypeNode[] = [];
   private missingDollarIdents = new WeakSet<object>();
   /** #include 展开后的行号 → 原始文件/行号映射。 */
   private includeLineOrigins: IncludeLineOrigin[] = [];
@@ -1988,7 +2265,14 @@ export class Compiler {
       this.currentFile = rec.sourcePath;
       try {
         const env = this.staticMakeEnv(null, rec.closure);
-        this.staticCheckFunction(rec.expr, env, rec.sourcePath, rec.typeBindings, rec.expr);
+        this.staticCheckFunction(
+          rec.expr,
+          env,
+          rec.sourcePath,
+          rec.typeBindings,
+          rec.expr,
+          rec.expectedFnType,
+        );
       } catch (e) {
         if (e instanceof CompileError) {
           this.staticError(
@@ -2015,8 +2299,13 @@ export class Compiler {
     file: string | null,
     typeBindings: Map<string, TypeNode> | undefined,
     key: object,
+    expectedFnType?: TypeNode,
   ): void {
-    if (this.staticCheckedFns.has(key)) return;
+    const sigKey = expectedFnType ? `expected:${this.typeKey(expectedFnType)}` : 'plain';
+    const doneSigs = this.staticCheckedFnSignatures.get(key);
+    if (doneSigs?.has(sigKey)) return;
+    if (!doneSigs) this.staticCheckedFnSignatures.set(key, new Set([sigKey]));
+    else doneSigs.add(sigKey);
     this.staticCheckedFns.add(key);
     const prevFile = this.currentFile;
     this.currentFile = file;
@@ -2026,6 +2315,14 @@ export class Compiler {
     }
     for (const tp of fnExpr.typeParams ?? []) pushed.set(tp, this.staticAnyType());
     this.typeParamStack.push(pushed);
+    let pushedExpectedReturn = false;
+    if (expectedFnType) {
+      const eff = this.tryResolve(expectedFnType);
+      if (eff && eff.kind === 'fn') {
+        this.staticExpectedReturnStack.push(eff.ret);
+        pushedExpectedReturn = true;
+      }
+    }
     try {
       const env = this.staticMakeEnv(outerEnv, null);
       let variadicElem: TypeNode | undefined;
@@ -2067,6 +2364,7 @@ export class Compiler {
         throw e;
       }
     } finally {
+      if (pushedExpectedReturn) this.staticExpectedReturnStack.pop();
       this.typeParamStack.pop();
       this.currentFile = prevFile;
     }
@@ -2180,9 +2478,14 @@ export class Compiler {
     if (found) {
       if (found.env.placeholders.has(name)) {
         const info = this.staticInferExpr(expr, env, undefined, file);
+        const rt = this.tryResolve(found.binding.type);
+        const hasFnSignature =
+          !!rt &&
+          (rt.kind === 'fn' ||
+            (rt.kind === 'union' && rt.members.some((m) => this.tryResolve(m)?.kind === 'fn')));
         found.env.vars.set(name, {
-          type: info.type,
-          fn: info.fn ?? found.binding.fn,
+          type: hasFnSignature ? found.binding.type : info.type,
+          fn: hasFnSignature ? undefined : (info.fn ?? found.binding.fn),
           builtin: info.builtin ?? found.binding.builtin,
         });
         found.env.placeholders.delete(name);
@@ -2213,7 +2516,16 @@ export class Compiler {
       if (stmt.expr) {
         const info = this.staticInferExpr(stmt.expr, env, t, file);
         this.staticCheckCompatible(info, stmt.expr, t, `变量 ${stmt.name}`, file);
-        env.vars.set(stmt.name, { type: t, fn: info.fn, builtin: info.builtin });
+        const rt = this.tryResolve(t);
+        const hasFnSignature =
+          !!rt &&
+          (rt.kind === 'fn' ||
+            (rt.kind === 'union' && rt.members.some((m) => this.tryResolve(m)?.kind === 'fn')));
+        env.vars.set(stmt.name, {
+          type: t,
+          fn: hasFnSignature ? undefined : info.fn,
+          builtin: info.builtin,
+        });
       } else {
         if (!(t.kind === 'prim' && (t.name === 'any' || t.name === 'null'))) {
           if (!this.isAssignable(this.staticPrimType('null'), t)) {
@@ -2240,7 +2552,16 @@ export class Compiler {
         }
         const info = this.staticInferExpr(stmt.expr!, env, t, file);
         this.staticCheckCompatible(info, stmt.expr!, t, `变量 ${stmt.name}`, file);
-        env.vars.set(stmt.name, { type: t, fn: info.fn, builtin: info.builtin });
+        const rt = this.tryResolve(t);
+        const hasFnSignature =
+          !!rt &&
+          (rt.kind === 'fn' ||
+            (rt.kind === 'union' && rt.members.some((m) => this.tryResolve(m)?.kind === 'fn')));
+        env.vars.set(stmt.name, {
+          type: t,
+          fn: hasFnSignature ? undefined : info.fn,
+          builtin: info.builtin,
+        });
       } else {
         const info = this.staticInferExpr(stmt.expr!, env, undefined, file);
         env.vars.set(stmt.name, { type: info.type, fn: info.fn, builtin: info.builtin });
@@ -2281,6 +2602,8 @@ export class Compiler {
         ) {
           this.staticError(`下标类型错误：需要 number，得到类型 ${this.displayType(it)}`, target.index, file);
         }
+      } else if (containerType.kind === 'record') {
+        expectedElem = containerType.value;
       } else if (containerType.kind === 'object' || (containerType.kind === 'prim' && containerType.name === 'object')) {
         // 与运行时一致：对象下标赋值不做字段类型检查。
       } else if (!(containerType.kind === 'prim' && containerType.name === 'any') && containerType.kind !== 'union') {
@@ -2349,6 +2672,93 @@ export class Compiler {
     return { ...type, fields };
   }
 
+  private staticLiteralNumValue(raw: string): number | null {
+    const norm = raw
+      .replace(/^\+/, '')
+      .replace(/^(\d+)en(\d+)$/i, '$1e-$2');
+    const n = Number(norm);
+    return Number.isNaN(n) ? null : n;
+  }
+
+  private staticFnMetaCompatible(
+    meta: StaticFnMeta,
+    target: Extract<TypeNode, { kind: 'fn' }>,
+  ): boolean {
+    if (meta.typeParams && meta.typeParams.length > 0) return true;
+    const actualFixed: TypeNode[] = [];
+    let actualVariadic: TypeNode | undefined;
+    let requiredCount = 0;
+    for (const p of meta.params) {
+      let pt: TypeNode | null;
+      try {
+        pt = this.tryResolve(p.type);
+      } catch {
+        return false;
+      }
+      if (!pt) return false;
+      if (p.variadic) actualVariadic = pt;
+      else {
+        actualFixed.push(pt);
+        if (!p.defaultExpr) requiredCount++;
+      }
+    }
+    const targetFixed: TypeNode[] = [];
+    let targetVariadic: TypeNode | undefined;
+    for (const p of target.params) {
+      if (p.variadic) targetVariadic = p.type;
+      else targetFixed.push(p.type);
+    }
+    if (requiredCount > targetFixed.length) return false;
+    if (targetVariadic) {
+      if (!actualVariadic) return false;
+    } else if (actualVariadic) {
+      if (requiredCount > targetFixed.length) return false;
+    } else if (actualFixed.length < targetFixed.length) {
+      return false;
+    }
+    for (let i = 0; i < targetFixed.length; i++) {
+      const actualParam = i < actualFixed.length ? actualFixed[i] : actualVariadic;
+      if (!actualParam) return false;
+      if (!this.isAssignable(targetFixed[i], actualParam)) return false;
+    }
+    if (targetVariadic) {
+      if (!actualVariadic) return false;
+      if (!this.isAssignable(targetVariadic, actualVariadic)) return false;
+    }
+    return true;
+  }
+
+  private staticValueMatchesTarget(info: StaticValue, exp: TypeNode): boolean {
+    if (exp.kind === 'prim' && (exp.name === 'any' || exp.name === 'void')) return true;
+    if (exp.kind === 'union') {
+      return exp.members.some((m) => {
+        const rm = this.tryResolve(m);
+        return rm ? this.staticValueMatchesTarget(info, rm) : false;
+      });
+    }
+    if (exp.kind === 'literal') {
+      if (exp.valueType === 'number') {
+        if (info.literalNumRaw === undefined) return this.isAssignable(info.type, exp);
+        const n = this.staticLiteralNumValue(info.literalNumRaw);
+        return n !== null && Object.is(n, exp.value);
+      }
+      if (exp.valueType === 'string') {
+        if (info.literalStr === undefined) return this.isAssignable(info.type, exp);
+        return info.literalStr === exp.value;
+      }
+      if (info.literalBool === undefined) return this.isAssignable(info.type, exp);
+      return info.literalBool === exp.value;
+    }
+    if (exp.kind === 'fn') {
+      if (info.fn) return this.staticFnMetaCompatible(info.fn, exp);
+      return this.isAssignable(info.type, exp);
+    }
+    const src = this.tryResolve(info.type);
+    if (!src) return false;
+    if (src.kind === 'prim' && src.name === 'any') return true;
+    return this.isAssignable(src, exp);
+  }
+
   staticCheckCompatible(
     info: StaticValue,
     expr: Expr,
@@ -2374,15 +2784,21 @@ export class Compiler {
       }
       return;
     }
-    if (src.kind === 'union') return;
-    if (!this.isAssignable(src, exp)) {
-      const suffix = context ? `（${context}）` : '';
+    if (this.staticValueMatchesTarget(info, exp)) return;
+    const suffix = context ? `（${context}）` : '';
+    if (exp.kind === 'fn' && info.fn) {
       this.staticError(
-        `不能将类型 ${this.displayType(src)} 赋值给 ${this.displayType(exp)}${suffix}`,
+        `函数类型不匹配：需要 ${this.displayType(expected)}，函数参数或签名不兼容${suffix}`,
         expr,
         file,
       );
+      return;
     }
+    this.staticError(
+      `不能将类型 ${this.displayType(src)} 赋值给 ${this.displayType(expected)}${suffix}`,
+      expr,
+      file,
+    );
   }
 
   staticInferExpr(
@@ -2409,7 +2825,7 @@ export class Compiler {
       case 'str':
         return { type: this.staticPrimType('string'), literalStr: expr.value };
       case 'bool':
-        return { type: this.staticPrimType('bool') };
+        return { type: this.staticPrimType('bool'), literalBool: expr.value };
       case 'null':
         return { type: this.staticPrimType('null') };
       case 'word':
@@ -2458,19 +2874,36 @@ export class Compiler {
       case 'object': {
         const expResolved = expected ? this.tryResolve(expected) : null;
         let expObj: Extract<TypeNode, { kind: 'object' }> | undefined;
+        let expRecord: Extract<TypeNode, { kind: 'record' }> | undefined;
         if (expResolved && expResolved.kind === 'object') {
           expObj = expResolved;
+        } else if (expResolved && expResolved.kind === 'record') {
+          expRecord = expResolved;
         } else if (expResolved && expResolved.kind === 'union') {
-          const members = expResolved.members.filter(
+          const resolvedMembers = expResolved.members.map((m) => this.tryResolve(m)).filter((m): m is TypeNode => !!m);
+          const members = resolvedMembers.filter(
             (m): m is Extract<TypeNode, { kind: 'object' }> => m.kind === 'object',
           );
           if (members.length === 1) expObj = members[0];
+          const records = resolvedMembers.filter(
+            (m): m is Extract<TypeNode, { kind: 'record' }> => m.kind === 'record',
+          );
+          if (records.length === 1) expRecord = records[0];
         }
         const fields: { name: string; type: TypeNode }[] = [];
         const seen = new Set<string>();
         for (const entry of expr.entries) {
           seen.add(entry.key);
-          const fieldType = expObj?.fields.find((f) => f.name === entry.key)?.type;
+          const fieldType =
+            expObj?.fields.find((f) => f.name === entry.key)?.type ??
+            expRecord?.value;
+          if (expRecord && !this.objectKeyAllowed(entry.key, expRecord.key)) {
+            this.staticError(
+              `对象键 ${JSON.stringify(entry.key)} 不符合键类型 ${this.displayType(expRecord.key)}`,
+              expr,
+              file,
+            );
+          }
           const info = this.staticInferExpr(entry.value, env, fieldType, file);
           if (fieldType) {
             this.staticCheckCompatible(info, entry.value, fieldType, `对象字段 ${entry.key}`, file);
@@ -2489,6 +2922,7 @@ export class Compiler {
           }
           return { type: expObj };
         }
+        if (expRecord) return { type: expRecord };
         return { type: { kind: 'object', fields } };
       }
       case 'index': {
@@ -2508,6 +2942,9 @@ export class Compiler {
             this.staticError(`下标类型错误：需要 number，得到类型 ${this.displayType(it)}`, expr.index, file);
           }
           return tt.kind === 'array' ? { type: tt.elem } : { type: this.staticPrimType('string') };
+        }
+        if (tt.kind === 'record') {
+          return { type: tt.value };
         }
         if (tt.kind === 'object' || (tt.kind === 'prim' && tt.name === 'object')) {
           if (tt.kind === 'object') {
@@ -2530,15 +2967,82 @@ export class Compiler {
           typeParams: expr.typeParams,
           body: expr.body,
         };
-        this.staticCheckFunction(expr, env, file, undefined, expr);
+        let expectedFnType: TypeNode | undefined;
+        if (expected) {
+          const eff = this.tryResolve(expected);
+          if (eff && eff.kind === 'fn') expectedFnType = eff;
+          else if (eff && eff.kind === 'union') {
+            const fns = eff.members
+              .map((m) => this.tryResolve(m))
+              .filter((m): m is Extract<TypeNode, { kind: 'fn' }> => !!m && m.kind === 'fn');
+            if (fns.length === 1) expectedFnType = fns[0];
+          }
+        }
+        this.staticCheckFunction(expr, env, file, undefined, expr, expectedFnType);
         return { type: this.staticPrimType('function'), fn: meta };
       }
       case 'typedecl': {
-        this.staticResolveTypeSafe(expr.typeExpr, expr, file);
-        this.aliases.set(expr.name, expr.typeExpr);
+        this.registerTypeAlias(expr);
         return { type: this.staticAnyType() };
       }
     }
+  }
+
+  private singleFnType(t: TypeNode): Extract<TypeNode, { kind: 'fn' }> | null {
+    const rt = this.tryResolve(t);
+    if (!rt) return null;
+    if (rt.kind === 'fn') return rt;
+    if (rt.kind === 'union') {
+      const fns = rt.members
+        .map((m) => this.tryResolve(m))
+        .filter((m): m is Extract<TypeNode, { kind: 'fn' }> => !!m && m.kind === 'fn');
+      if (fns.length === 1) return fns[0];
+    }
+    return null;
+  }
+
+  staticCheckFnTypeCall(
+    fnType: Extract<TypeNode, { kind: 'fn' }>,
+    call: Extract<Expr, { kind: 'call' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): StaticValue {
+    let variadicIndex = -1;
+    for (let i = 0; i < fnType.params.length; i++) {
+      if (fnType.params[i].variadic) {
+        variadicIndex = i;
+        break;
+      }
+    }
+    const fixedCount = variadicIndex >= 0 ? variadicIndex : fnType.params.length;
+    const hasCallArg = call.args.some((a) => a.kind === 'call');
+    if (!hasCallArg) {
+      if (variadicIndex < 0 && call.args.length !== fixedCount) {
+        this.staticError(
+          `函数调用参数数量不匹配：需要 ${fixedCount} 个，得到 ${call.args.length} 个（签名 ${this.displayType(fnType)}）`,
+          call,
+          file,
+        );
+      } else if (variadicIndex >= 0 && call.args.length < fixedCount) {
+        this.staticError(
+          `函数调用缺少参数：至少需要 ${fixedCount} 个，得到 ${call.args.length} 个（签名 ${this.displayType(fnType)}）`,
+          call,
+          file,
+        );
+      }
+    }
+    const paramTypes = fnType.params.map((p) => this.tryResolve(p.type) ?? p.type);
+    for (let i = 0; i < call.args.length; i++) {
+      const slot = variadicIndex >= 0 && i >= variadicIndex ? variadicIndex : i;
+      const pt = slot < paramTypes.length ? paramTypes[slot] : undefined;
+      const arg = call.args[i];
+      const info = this.staticInferExpr(arg, env, pt, file);
+      if (pt) {
+        this.staticCheckCompatible(info, arg, pt, `参数 ${slot + 1}`, file);
+      }
+    }
+    const ret = this.tryResolve(fnType.ret) ?? fnType.ret ?? this.staticAnyType();
+    return { type: ret };
   }
 
   staticInferCall(
@@ -2559,7 +3063,9 @@ export class Compiler {
           builtinName = binding.builtin;
         } else {
           const t = this.tryResolve(binding.type) ?? this.staticAnyType();
+          const fnType = this.singleFnType(t);
           const callable =
+            !!fnType ||
             t.kind === 'union' ||
             (t.kind === 'prim' && (t.name === 'any' || t.name === 'function'));
           if (!callable) {
@@ -2567,6 +3073,7 @@ export class Compiler {
             for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
             return { type: this.staticAnyType() };
           }
+          if (fnType) return this.staticCheckFnTypeCall(fnType, call, env, file);
         }
       } else if (BUILTINS.has(name)) {
         builtinName = name;
@@ -2583,7 +3090,9 @@ export class Compiler {
         builtinName = calleeInfo.builtin;
       } else {
         const t = this.tryResolve(calleeInfo.type) ?? this.staticAnyType();
+        const fnType = this.singleFnType(t);
         const callable =
+          !!fnType ||
           t.kind === 'union' ||
           (t.kind === 'prim' && (t.name === 'any' || t.name === 'function'));
         if (!callable) {
@@ -2591,6 +3100,7 @@ export class Compiler {
           for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
           return { type: this.staticAnyType() };
         }
+        if (fnType) return this.staticCheckFnTypeCall(fnType, call, env, file);
       }
     }
     if (fnMeta) return this.staticCheckUserCall(fnMeta, call, env, file);
@@ -2679,14 +3189,157 @@ export class Compiler {
     }
   }
 
+  private staticConditionVarName(expr: Expr, env: StaticEnv): string | null {
+    if (expr.kind === 'var') return expr.name;
+    if (expr.kind === 'ident' && this.staticLookup(env, expr.name)) return expr.name;
+    return null;
+  }
+
+  private staticTypeofVarName(expr: Expr, env: StaticEnv): string | null {
+    if (
+      expr.kind === 'call' &&
+      expr.callee.kind === 'ident' &&
+      expr.callee.name === 'typeof' &&
+      expr.args.length === 1
+    ) {
+      return this.staticConditionVarName(expr.args[0], env);
+    }
+    return null;
+  }
+
+  private staticAnalyzeNarrowing(
+    expr: Expr,
+    env: StaticEnv,
+  ): { then: Map<string, TypeNode>; else: Map<string, TypeNode> } {
+    const empty = () => ({ then: new Map<string, TypeNode>(), else: new Map<string, TypeNode>() });
+    if (expr.kind !== 'call' || expr.callee.kind !== 'ident') return empty();
+    const name = expr.callee.name;
+    const args = expr.args;
+    try {
+      if (name === 'not' && args.length === 1) {
+        const inner = this.staticAnalyzeNarrowing(args[0], env);
+        return { then: inner.else, else: inner.then };
+      }
+      if (name === 'and' && args.length >= 1) {
+        let narrowed = new Map<string, TypeNode>();
+        for (const arg of args) {
+          const r = this.staticAnalyzeNarrowing(arg, env);
+          narrowed = this.mergeNarrowMaps(narrowed, r.then);
+        }
+        return { then: narrowed, else: new Map() };
+      }
+      if (name === 'or' && args.length >= 1) {
+        let narrowed = new Map<string, TypeNode>();
+        for (const arg of args) {
+          const r = this.staticAnalyzeNarrowing(arg, env);
+          narrowed = this.mergeNarrowMaps(narrowed, r.else);
+        }
+        return { then: new Map(), else: narrowed };
+      }
+      if ((name === 'eq' || name === 'ne') && args.length === 2) {
+        const a = args[0];
+        const b = args[1];
+        const makeMaps = (varName: string, thenType: TypeNode | null, elseType: TypeNode | null) => {
+          const thenMap = new Map<string, TypeNode>();
+          const elseMap = new Map<string, TypeNode>();
+          if (thenType) thenMap.set(varName, thenType);
+          if (elseType) elseMap.set(varName, elseType);
+          return name === 'ne' ? { then: elseMap, else: thenMap } : { then: thenMap, else: elseMap };
+        };
+        let typeofVar = this.staticTypeofVarName(a, env);
+        let other = b;
+        if (!typeofVar) {
+          typeofVar = this.staticTypeofVarName(b, env);
+          other = a;
+        }
+        if (typeofVar && other.kind === 'str') {
+          const category = other.value;
+          if (category !== 'multi') {
+            const found = this.staticLookup(env, typeofVar);
+            if (!found) return empty();
+            const current = found.binding.type;
+            const thenType = this.narrowByCategory(current, category, true);
+            const elseType = this.narrowByCategory(current, category, false);
+            return makeMaps(typeofVar, thenType, elseType);
+          }
+        }
+        let varName = this.staticConditionVarName(a, env);
+        other = b;
+        if (!varName) {
+          varName = this.staticConditionVarName(b, env);
+          other = a;
+        }
+        if (varName && other.kind === 'null') {
+          const found = this.staticLookup(env, varName);
+          if (!found) return empty();
+          const current = found.binding.type;
+          const thenType = this.narrowByNull(current, true);
+          const elseType = this.narrowByNull(current, false);
+          return makeMaps(varName, thenType, elseType);
+        }
+      }
+    } catch {
+      return empty();
+    }
+    return empty();
+  }
+
+  private staticNarrowEnv(env: StaticEnv, narrow: Map<string, TypeNode>): StaticEnv {
+    if (narrow.size === 0) return env;
+    const child = this.staticMakeEnv(env, null);
+    for (const [name, type] of narrow) {
+      const found = this.staticLookup(env, name);
+      if (!found) continue;
+      child.vars.set(name, {
+        type,
+        fn: found.binding.fn,
+        builtin: found.binding.builtin,
+      });
+    }
+    return child;
+  }
+
+  staticCheckIfCall(
+    call: Extract<Expr, { kind: 'call' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): StaticValue {
+    if (call.typeArgs) {
+      this.staticError('内置函数 if 不接受类型参数', call.callee, file);
+    }
+    const args = call.args;
+    const hasCallArg = args.some((a) => a.kind === 'call');
+    if (!hasCallArg && (args.length < 2 || args.length > 3)) {
+      this.staticError(`if 需要 2~3 个参数，得到 ${args.length} 个`, call, file);
+    }
+    if (args[0]) this.staticInferExpr(args[0], env, undefined, file);
+    const narrowing = this.staticAnalyzeNarrowing(args[0], env);
+    for (const i of [1, 2]) {
+      if (i >= args.length) continue;
+      const branchEnv = this.staticNarrowEnv(env, i === 1 ? narrowing.then : narrowing.else);
+      const info = this.staticInferExpr(args[i], branchEnv, undefined, file);
+      const t = this.tryResolve(info.type);
+      if (t && !(info.fn || (t.kind === 'prim' && t.name === 'function'))) {
+        this.staticError(`需要函数值，得到类型 ${this.displayType(t)}`, args[i], file);
+      }
+    }
+    return { type: this.staticAnyType() };
+  }
+
   staticCheckBuiltinCall(
     name: string,
     call: Extract<Expr, { kind: 'call' }>,
     env: StaticEnv,
     file: string | null,
   ): StaticValue {
+    if (name === 'if') return this.staticCheckIfCall(call, env, file);
     const args = call.args;
-    const argInfos = args.map((a) => this.staticInferExpr(a, env, undefined, file));
+    const expectedReturn = name === 'return'
+      ? this.staticExpectedReturnStack[this.staticExpectedReturnStack.length - 1]
+      : undefined;
+    const argInfos = name === 'return' && expectedReturn
+      ? []
+      : args.map((a) => this.staticInferExpr(a, env, undefined, file));
     const structuralOr = name === 'or' && this.isStaticXclOrCall(call, argInfos);
     const deferred = new Set([
       'if',
@@ -2797,6 +3450,14 @@ export class Compiler {
 
     if (name === 'return') {
       checkArgc(0, 9999);
+      if (expectedReturn) {
+        if (args.length === 1) {
+          const info = this.staticInferExpr(args[0], env, expectedReturn, file);
+          this.staticCheckCompatible(info, args[0], expectedReturn, '返回值', file);
+        } else if (args.length > 1) {
+          for (const arg of args) this.staticInferExpr(arg, env, undefined, file);
+        }
+      }
       return { type: anyType };
     }
     if (name === 'error') {
@@ -3090,34 +3751,211 @@ export class Compiler {
 
   /* ---------------- 类型工具 ---------------- */
 
-  resolveType(t: TypeNode, seen: Set<string> = new Set()): TypeNode {
+  registerTypeAlias(expr: Extract<Expr, { kind: 'typedecl' }>): void {
+    this.aliases.set(expr.name, { params: expr.typeParams ?? [], body: expr.typeExpr });
+  }
+
+  /** 用于递归类型配对/展开去重的稳定结构键（不展开别名）。 */
+  typeKey(t: TypeNode, seen: Set<TypeNode> = new Set()): string {
+    if (seen.has(t)) return 'rec';
+    seen.add(t);
+    try {
+      switch (t.kind) {
+        case 'prim':
+          return `prim:${t.name}`;
+        case 'modifier':
+          return `mod:${t.values ? t.values.join(',') : '*'}`;
+        case 'literal':
+          return `lit:${t.valueType}:${JSON.stringify(t.value)}`;
+        case 'array':
+          return `arr:${t.length ?? ''}<${this.typeKey(t.elem, new Set(seen))}>`;
+        case 'union':
+          return `union<${t.members.map((m) => this.typeKey(m, new Set(seen))).join('|')}>`;
+        case 'object':
+          return `obj{${t.fields
+            .map((f) => `${JSON.stringify(f.name)}:${this.typeKey(f.type, new Set(seen))}`)
+            .join(',')}}`;
+        case 'fn':
+          return `fn<${t.params
+            .map((p) => `${p.variadic ? '...' : ''}${this.typeKey(p.type, new Set(seen))}`)
+            .join(',')}=>${this.typeKey(t.ret, new Set(seen))}>`;
+        case 'record':
+          return `rec<${this.typeKey(t.key, new Set(seen))},${this.typeKey(t.value, new Set(seen))}>`;
+        case 'alias':
+          return `alias:${t.name}<${(t.args ?? []).map((a) => this.typeKey(a, new Set(seen))).join(',')}>`;
+      }
+    } finally {
+      seen.delete(t);
+    }
+  }
+
+  private typeParamBinding(name: string): TypeNode | undefined {
+    for (let i = this.typeParamStack.length - 1; i >= 0; i--) {
+      const bound = this.typeParamStack[i].get(name);
+      if (bound) return bound;
+    }
+    return undefined;
+  }
+
+  /** 展开一层类型别名（或取类型参数绑定），不递归展开结果。 */
+  expandAliasOnce(t: Extract<TypeNode, { kind: 'alias' }>): TypeNode {
+    const bound = this.typeParamBinding(t.name);
+    if (bound) {
+      if (t.args && t.args.length > 0) {
+        this.fail(`类型参数 ${t.name} 不能带类型实参`, t.loc);
+      }
+      return bound;
+    }
+    const def = this.aliases.get(t.name);
+    if (!def) this.fail(`未定义的类型：${t.name}`, t.loc);
+    const args = t.args ?? [];
+    if (def.params.length === 0) {
+      if (args.length > 0) {
+        this.fail(`类型别名 ${t.name} 不是泛型类型，不能提供类型参数`, t.loc);
+      }
+      return def.body;
+    }
+    if (args.length !== def.params.length) {
+      this.fail(
+        `类型别名 ${t.name} 需要 ${def.params.length} 个类型参数，得到 ${args.length} 个`,
+        t.loc,
+      );
+    }
+    if (args.length === 0) return def.body;
+    const subst = new Map<string, TypeNode>();
+    def.params.forEach((param, index) => subst.set(param, args[index]));
+    return this.substituteTypeNode(def.body, subst);
+  }
+
+  resolveType(t: TypeNode): TypeNode {
+    return this.resolveTypeInner(t, { active: new Map(), budget: { count: 0 } });
+  }
+
+  private markActiveConstructors(ctx: { active: Map<string, { sawConstructor: boolean }> }): () => void {
+    const saved: { entry: { sawConstructor: boolean }; previous: boolean }[] = [];
+    for (const entry of ctx.active.values()) {
+      saved.push({ entry, previous: entry.sawConstructor });
+      entry.sawConstructor = true;
+    }
+    return () => {
+      for (const item of saved) item.entry.sawConstructor = item.previous;
+    };
+  }
+
+  private resolveTypeInner(
+    t: TypeNode,
+    ctx: { active: Map<string, { sawConstructor: boolean }>; budget: { count: number } },
+  ): TypeNode {
     if (t.kind === 'alias') {
-      for (let i = this.typeParamStack.length - 1; i >= 0; i--) {
-        const bound = this.typeParamStack[i].get(t.name);
-        if (bound) {
-          const key = `$typeparam:${t.name}`;
-          if (seen.has(key)) this.fail(`类型参数成环：${t.name}`, t.loc);
-          seen.add(key);
-          return this.resolveType(bound, seen);
+      const bound = this.typeParamBinding(t.name);
+      if (bound) {
+        const key = `$typeparam:${t.name}`;
+        if (ctx.active.has(key)) this.fail(`类型参数成环：${t.name}`, t.loc);
+        ctx.active.set(key, { sawConstructor: false });
+        try {
+          return this.resolveTypeInner(bound, ctx);
+        } finally {
+          ctx.active.delete(key);
         }
       }
-      if (seen.has(t.name)) this.fail(`类型别名成环：${t.name}`, t.loc);
-      const target = this.aliases.get(t.name);
-      if (!target) this.fail(`未定义的类型：${t.name}`, t.loc);
-      seen.add(t.name);
-      return this.resolveType(target, seen);
+      const def = this.aliases.get(t.name);
+      if (!def) this.fail(`未定义的类型：${t.name}`, t.loc);
+      const args = t.args ?? [];
+      if (def.params.length === 0) {
+        if (args.length > 0) {
+          this.fail(`类型别名 ${t.name} 不是泛型类型，不能提供类型参数`, t.loc);
+        }
+      } else if (args.length !== def.params.length) {
+        this.fail(
+          `类型别名 ${t.name} 需要 ${def.params.length} 个类型参数，得到 ${args.length} 个`,
+          t.loc,
+        );
+      }
+      const key = def.params.length === 0
+        ? t.name
+        : `${t.name}<${args.map((a) => this.typeKey(a)).join(',')}>`;
+      const existing = ctx.active.get(key);
+      if (existing) {
+        if (!existing.sawConstructor) {
+          this.fail(`类型别名成环：${t.name}`, t.loc);
+        }
+        return { kind: 'alias', name: t.name, args: args.length > 0 ? args : undefined, loc: t.loc };
+      }
+      ctx.budget.count++;
+      if (ctx.budget.count > 512) {
+        this.fail(`类型别名递归展开过深：${t.name}（泛型递归请保持类型实参不再增长）`, t.loc);
+      }
+      let expanded: TypeNode;
+      if (def.params.length === 0) {
+        expanded = def.body;
+      } else {
+        const subst = new Map<string, TypeNode>();
+        def.params.forEach((param, index) => subst.set(param, args[index]));
+        expanded = this.substituteTypeNode(def.body, subst);
+      }
+      ctx.active.set(key, { sawConstructor: false });
+      try {
+        return this.resolveTypeInner(expanded, ctx);
+      } finally {
+        ctx.active.delete(key);
+      }
     }
     if (t.kind === 'array') {
-      return { ...t, elem: this.resolveType(t.elem, seen) };
+      const restore = this.markActiveConstructors(ctx);
+      try {
+        return { ...t, elem: this.resolveTypeInner(t.elem, ctx) };
+      } finally {
+        restore();
+      }
     }
     if (t.kind === 'union') {
-      return { ...t, members: t.members.map((m) => this.resolveType(m, new Set(seen))) };
+      return { ...t, members: t.members.map((m) => this.resolveTypeInner(m, ctx)) };
     }
     if (t.kind === 'object') {
       return {
         ...t,
-        fields: t.fields.map((f) => ({ ...f, type: this.resolveType(f.type, new Set(seen)) })),
+        fields: t.fields.map((f) => {
+          const restore = this.markActiveConstructors(ctx);
+          try {
+            return { ...f, type: this.resolveTypeInner(f.type, ctx) };
+          } finally {
+            restore();
+          }
+        }),
       };
+    }
+    if (t.kind === 'fn') {
+      return {
+        ...t,
+        params: t.params.map((p) => {
+          const restore = this.markActiveConstructors(ctx);
+          try {
+            return { ...p, type: this.resolveTypeInner(p.type, ctx) };
+          } finally {
+            restore();
+          }
+        }),
+        ret: (() => {
+          const restore = this.markActiveConstructors(ctx);
+          try {
+            return this.resolveTypeInner(t.ret, ctx);
+          } finally {
+            restore();
+          }
+        })(),
+      };
+    }
+    if (t.kind === 'record') {
+      const restore = this.markActiveConstructors(ctx);
+      try {
+        return {
+          ...t,
+          key: this.resolveTypeInner(t.key, ctx),
+          value: this.resolveTypeInner(t.value, ctx),
+        };
+      } finally {
+        restore();
+      }
     }
     return t;
   }
@@ -3130,31 +3968,118 @@ export class Compiler {
     return merged.size > 0 ? merged : undefined;
   }
 
-  substituteTypeNode(t: TypeNode, subst: Map<string, TypeNode>, seen: Set<string> = new Set()): TypeNode {
-    if (t.kind === 'alias' && subst.has(t.name)) {
-      if (seen.has(t.name)) return t;
-      seen.add(t.name);
-      return this.substituteTypeNode(subst.get(t.name)!, subst, seen);
+  substituteTypeNode(
+    t: TypeNode,
+    subst: Map<string, TypeNode>,
+    seen: Set<string> = new Set(),
+  ): TypeNode {
+    if (t.kind === 'alias') {
+      if (subst.has(t.name)) {
+        if (seen.has(t.name)) return t;
+        const nextSeen = new Set(seen);
+        nextSeen.add(t.name);
+        return this.substituteTypeNode(subst.get(t.name)!, subst, nextSeen);
+      }
+      if (t.args && t.args.length > 0) {
+        return {
+          ...t,
+          args: t.args.map((a) => this.substituteTypeNode(a, subst, new Set(seen))),
+        };
+      }
+      return t;
     }
-    if (t.kind === 'array') return { ...t, elem: this.substituteTypeNode(t.elem, subst, seen) };
-    if (t.kind === 'union') return { ...t, members: t.members.map((m) => this.substituteTypeNode(m, subst, seen)) };
+    if (t.kind === 'array') {
+      return { ...t, elem: this.substituteTypeNode(t.elem, subst, new Set(seen)) };
+    }
+    if (t.kind === 'union') {
+      return {
+        ...t,
+        members: t.members.map((m) => this.substituteTypeNode(m, subst, new Set(seen))),
+      };
+    }
+    if (t.kind === 'object') {
+      return {
+        ...t,
+        fields: t.fields.map((f) => ({
+          ...f,
+          type: this.substituteTypeNode(f.type, subst, new Set(seen)),
+        })),
+      };
+    }
+    if (t.kind === 'fn') {
+      return {
+        ...t,
+        params: t.params.map((p) => ({
+          ...p,
+          type: this.substituteTypeNode(p.type, subst, new Set(seen)),
+        })),
+        ret: this.substituteTypeNode(t.ret, subst, new Set(seen)),
+      };
+    }
+    if (t.kind === 'record') {
+      return {
+        ...t,
+        key: this.substituteTypeNode(t.key, subst, new Set(seen)),
+        value: this.substituteTypeNode(t.value, subst, new Set(seen)),
+      };
+    }
     return t;
   }
 
-  typeContainsTypeParam(t: TypeNode, typeParams: Set<string>): boolean {
+  typeContainsTypeParam(t: TypeNode, typeParams: Set<string>, seen = new Set<string>()): boolean {
     if (t.kind === 'alias') {
       if (typeParams.has(t.name)) return true;
-      const resolved = this.tryResolve(t);
-      return resolved ? this.typeContainsTypeParam(resolved, typeParams) : false;
+      if (t.args && t.args.some((a) => this.typeContainsTypeParam(a, typeParams, new Set(seen)))) {
+        return true;
+      }
+      if (seen.has(t.name)) return false;
+      const def = this.aliases.get(t.name);
+      if (!def) return false;
+      const nextSeen = new Set(seen);
+      nextSeen.add(t.name);
+      let expanded = def.body;
+      if (def.params.length > 0) {
+        if (!t.args || t.args.length !== def.params.length) return false;
+        const subst = new Map<string, TypeNode>();
+        def.params.forEach((p, i) => subst.set(p, t.args![i]));
+        expanded = this.substituteTypeNode(def.body, subst);
+      }
+      return this.typeContainsTypeParam(expanded, typeParams, nextSeen);
     }
-    if (t.kind === 'array') return this.typeContainsTypeParam(t.elem, typeParams);
-    if (t.kind === 'union') return t.members.some((m) => this.typeContainsTypeParam(m, typeParams));
+    if (t.kind === 'array') return this.typeContainsTypeParam(t.elem, typeParams, seen);
+    if (t.kind === 'union') {
+      return t.members.some((m) => this.typeContainsTypeParam(m, typeParams, new Set(seen)));
+    }
+    if (t.kind === 'object') {
+      return t.fields.some((f) => this.typeContainsTypeParam(f.type, typeParams, new Set(seen)));
+    }
+    if (t.kind === 'fn') {
+      return (
+        t.params.some((p) => this.typeContainsTypeParam(p.type, typeParams, new Set(seen))) ||
+        this.typeContainsTypeParam(t.ret, typeParams, new Set(seen))
+      );
+    }
+    if (t.kind === 'record') {
+      return (
+        this.typeContainsTypeParam(t.key, typeParams, new Set(seen)) ||
+        this.typeContainsTypeParam(t.value, typeParams, new Set(seen))
+      );
+    }
     return false;
   }
 
   inferPatternMatches(pattern: TypeNode, actual: TypeNode, typeParams: Set<string>): boolean {
     if (pattern.kind === 'alias') {
       if (typeParams.has(pattern.name)) return true;
+      if (pattern.args && pattern.args.some((a) => this.typeContainsTypeParam(a, typeParams))) {
+        // 泛型别名模式先按结构展开，再与实参比较
+        try {
+          const expanded = this.expandAliasOnce(pattern);
+          return this.inferPatternMatches(expanded, actual, typeParams);
+        } catch {
+          return false;
+        }
+      }
       const resolved = this.tryResolve(pattern);
       return resolved ? this.inferPatternMatches(resolved, actual, typeParams) : false;
     }
@@ -3193,9 +4118,13 @@ export class Compiler {
         }
         return;
       }
-      const resolved = this.tryResolve(p);
-      if (!resolved) return;
-      p = resolved;
+      let expanded: TypeNode;
+      try {
+        expanded = this.expandAliasOnce(p);
+      } catch {
+        return;
+      }
+      p = expanded;
     }
     let a = actual;
     try {
@@ -3222,20 +4151,65 @@ export class Compiler {
         if (onlyParamMember && !alreadyMatchesFixed) target = onlyParamMember;
       }
       if (target) this.inferTypeParams(target, a, typeParams, subst);
+      return;
+    }
+    if (p.kind === 'object' && a.kind === 'object') {
+      for (const field of p.fields) {
+        const af = a.fields.find((f) => f.name === field.name);
+        if (af) this.inferTypeParams(field.type, af.type, typeParams, subst);
+      }
+      return;
+    }
+    if (p.kind === 'record' && (a.kind === 'record' || a.kind === 'object')) {
+      if (a.kind === 'record') {
+        this.inferTypeParams(p.key, a.key, typeParams, subst);
+        this.inferTypeParams(p.value, a.value, typeParams, subst);
+      } else {
+        for (const field of a.fields) this.inferTypeParams(p.value, field.type, typeParams, subst);
+      }
+      return;
+    }
+    if (p.kind === 'fn' && a.kind === 'fn') {
+      const n = Math.min(p.params.length, a.params.length);
+      for (let i = 0; i < n; i++) {
+        this.inferTypeParams(p.params[i].type, a.params[i].type, typeParams, subst);
+      }
+      this.inferTypeParams(p.ret, a.ret, typeParams, subst);
     }
   }
 
   displayType(t: TypeNode, seen: Set<string> = new Set()): string {
     if (t.kind === 'alias') {
-      if (this.aliases.has(t.name) && !seen.has(t.name)) {
-        seen.add(t.name);
-        return this.displayType(this.aliases.get(t.name)!, seen);
+      const bound = this.typeParamBinding(t.name);
+      if (bound) return this.displayType(bound, seen);
+      const def = this.aliases.get(t.name);
+      if (!def) return t.name;
+      const args = t.args ?? [];
+      const key = def.params.length === 0
+        ? t.name
+        : `${t.name}<${args.map((a) => this.typeKey(a)).join(',')}>`;
+      if (seen.has(key)) {
+        if (args.length === 0) return t.name;
+        return `${t.name}<${args.map((a) => this.displayType(a, new Set(seen))).join(' ')}>`;
       }
-      return t.name;
+      let expanded: TypeNode;
+      try {
+        expanded = this.expandAliasOnce(t);
+      } catch {
+        return t.name;
+      }
+      const nextSeen = new Set(seen);
+      nextSeen.add(key);
+      return this.displayType(expanded, nextSeen);
     }
     if (t.kind === 'prim') return t.name;
     if (t.kind === 'modifier') {
       return t.values ? `modifier<${t.values.join(' ')}>` : 'modifier';
+    }
+    if (t.kind === 'literal') {
+      if (t.valueType === 'string') return JSON.stringify(t.value);
+      if (t.valueType === 'bool') return t.value ? 'true' : 'false';
+      return t.raw ?? String(t.value);
     }
     if (t.kind === 'union') {
       return t.members.map((m) => this.displayType(m, new Set(seen))).join('|');
@@ -3244,6 +4218,21 @@ export class Compiler {
       if (t.fields.length === 0) return '{}';
       return `{${t.fields.map((f) => `${f.name}:${this.displayType(f.type, new Set(seen))}`).join(' ')}}`;
     }
+    if (t.kind === 'fn') {
+      const params = t.params
+        .map((p) => {
+          const inner = this.displayType(p.type, new Set(seen));
+          const wrapped = this.isUnionType(p.type) ? `(${inner})` : inner;
+          return `${p.variadic ? '...' : ''}${wrapped}`;
+        })
+        .join(' ');
+      const retInner = this.displayType(t.ret, new Set(seen));
+      const retWrapped = this.isUnionType(t.ret) ? `(${retInner})` : retInner;
+      return `fn(${params})->${retWrapped}`;
+    }
+    if (t.kind === 'record') {
+      return `Record<${this.displayType(t.key, new Set(seen))} ${this.displayType(t.value, new Set(seen))}>`;
+    }
     const inner = this.displayType(t.elem, seen);
     const wrapped = this.isUnionType(t.elem) ? `(${inner})` : inner;
     return t.length === undefined ? `${wrapped}[]` : `${wrapped}[${t.length}]`;
@@ -3251,27 +4240,86 @@ export class Compiler {
 
   isUnionType(t: TypeNode, seen: Set<string> = new Set()): boolean {
     if (t.kind === 'union') return true;
-    if (t.kind === 'alias' && this.aliases.has(t.name) && !seen.has(t.name)) {
-      seen.add(t.name);
-      return this.isUnionType(this.aliases.get(t.name)!, seen);
+    if (t.kind === 'alias') {
+      const bound = this.typeParamBinding(t.name);
+      if (bound) return this.isUnionType(bound, seen);
+      const def = this.aliases.get(t.name);
+      if (!def) return false;
+      const args = t.args ?? [];
+      const key = def.params.length === 0
+        ? t.name
+        : `${t.name}<${args.map((a) => this.typeKey(a)).join(',')}>`;
+      if (seen.has(key)) return false;
+      let expanded: TypeNode;
+      try {
+        expanded = this.expandAliasOnce(t);
+      } catch {
+        return false;
+      }
+      const next = new Set(seen);
+      next.add(key);
+      return this.isUnionType(expanded, next);
     }
     return false;
   }
 
   isAssignable(from: TypeNode, to: TypeNode): boolean {
+    return this.isAssignableInner(from, to, new Set<string>());
+  }
+
+  private expandTypeHead(t: TypeNode): TypeNode {
+    let cur = t;
+    let steps = 0;
+    while (cur.kind === 'alias') {
+      cur = this.expandAliasOnce(cur);
+      steps++;
+      if (steps > 128) this.fail('类型别名递归展开过深', t.loc);
+    }
+    return cur;
+  }
+
+  private isAssignableInner(from: TypeNode, to: TypeNode, seenPairs: Set<string>): boolean {
+    const pairKey = `${this.typeKey(from)}<:${this.typeKey(to)}`;
+    if (seenPairs.has(pairKey)) return true;
+    seenPairs.add(pairKey);
+    let result = false;
+    try {
+      result = this.isAssignableExpanded(from, to, seenPairs);
+      return result;
+    } finally {
+      if (!result) seenPairs.delete(pairKey);
+    }
+  }
+
+  private isAssignableExpanded(from: TypeNode, to: TypeNode, seenPairs: Set<string>): boolean {
     let f: TypeNode;
     let t: TypeNode;
     try {
-      f = this.resolveType(from);
-      t = this.resolveType(to);
+      f = this.expandTypeHead(from);
+      t = this.expandTypeHead(to);
     } catch {
       return false;
     }
     if (t.kind === 'prim' && t.name === 'any') return true;
     if (f.kind === 'prim' && f.name === 'any') return true;
     if (t.kind === 'prim' && t.name === 'void') return true;
-    if (f.kind === 'union') return f.members.every((m) => this.isAssignable(m, t));
-    if (t.kind === 'union') return t.members.some((m) => this.isAssignable(f, m));
+    if (f.kind === 'union') {
+      return f.members.every((m) => this.isAssignableInner(m, t, seenPairs));
+    }
+    if (t.kind === 'union') {
+      return t.members.some((m) => this.isAssignableInner(f, m, seenPairs));
+    }
+    if (t.kind === 'literal') {
+      return (
+        f.kind === 'literal' &&
+        f.valueType === t.valueType &&
+        Object.is(f.value, t.value)
+      );
+    }
+    if (f.kind === 'literal') {
+      if (t.kind === 'prim') return t.name === f.valueType;
+      return false;
+    }
     if (f.kind === 'modifier' || t.kind === 'modifier') {
       if (f.kind === 'modifier' && t.kind === 'prim' && t.name === 'word') return true;
       if (f.kind === 'modifier' && t.kind === 'modifier') {
@@ -3286,19 +4334,135 @@ export class Compiler {
       if (t.length !== undefined) {
         if (f.length === undefined || f.length !== t.length) return false;
       }
-      return this.isAssignable(f.elem, t.elem);
+      return this.isAssignableInner(f.elem, t.elem, seenPairs);
+    }
+    if (f.kind === 'fn') {
+      if (t.kind === 'prim' && t.name === 'function') return true;
+      if (t.kind === 'fn') return this.isFnTypeAssignable(f, t, seenPairs);
+      return false;
+    }
+    if (f.kind === 'record') {
+      if (t.kind === 'prim' && t.name === 'object') return true;
+      if (t.kind === 'record') {
+        return (
+          this.isAssignableInner(t.key, f.key, seenPairs) &&
+          this.isAssignableInner(f.value, t.value, seenPairs)
+        );
+      }
+      if (t.kind === 'object') {
+        const keys = this.extractLiteralObjectKeys(f.key);
+        if (!keys) return false;
+        for (const targetField of t.fields) {
+          if (!keys.includes(targetField.name)) return false;
+          if (!this.isAssignableInner(f.value, targetField.type, seenPairs)) return false;
+        }
+        return true;
+      }
+      return false;
     }
     if (f.kind === 'object' && t.kind === 'prim' && t.name === 'object') return true;
+    if (f.kind === 'object' && t.kind === 'record') {
+      for (const field of f.fields) {
+        if (!this.objectKeyAllowed(field.name, t.key)) return false;
+        if (!this.isAssignableInner(field.type, t.value, seenPairs)) return false;
+      }
+      return true;
+    }
     if (f.kind === 'object' && t.kind === 'object') {
       const sourceFields = new Map(f.fields.map((field) => [field.name, field.type]));
       for (const targetField of t.fields) {
         const sourceType = sourceFields.get(targetField.name);
         if (!sourceType) return false;
-        if (!this.isAssignable(sourceType, targetField.type)) return false;
+        if (!this.isAssignableInner(sourceType, targetField.type, seenPairs)) return false;
       }
       return true;
     }
     return false;
+  }
+
+  private isFnTypeAssignable(
+    actual: Extract<TypeNode, { kind: 'fn' }>,
+    target: Extract<TypeNode, { kind: 'fn' }>,
+    seenPairs: Set<string>,
+  ): boolean {
+    const split = (params: TypeFnParam[]) => {
+      const fixed: TypeNode[] = [];
+      let variadic: TypeNode | undefined;
+      for (const p of params) {
+        if (p.variadic) variadic = p.type;
+        else fixed.push(p.type);
+      }
+      return { fixed, variadic };
+    };
+    const a = split(actual.params);
+    const b = split(target.params);
+    // target 能接受的调用参数个数范围必须被 actual 覆盖
+    if (a.fixed.length > b.fixed.length) return false;
+    if (b.variadic && !a.variadic) return false;
+    if (!b.variadic && a.variadic) {
+      // actual 可变参数可覆盖固定参数数量，只要 required 不超过 b
+    } else if (!b.variadic && !a.variadic) {
+      if (a.fixed.length !== b.fixed.length) return false;
+    }
+    for (let i = 0; i < b.fixed.length; i++) {
+      const actualParam =
+        i < a.fixed.length ? a.fixed[i] : a.variadic;
+      if (!actualParam) return false;
+      // 参数逆变：目标调用者传入的类型必须能赋给实际函数参数类型
+      if (!this.isAssignableInner(b.fixed[i], actualParam, new Set(seenPairs))) return false;
+    }
+    if (b.variadic) {
+      if (!a.variadic) return false;
+      if (!this.isAssignableInner(b.variadic, a.variadic, new Set(seenPairs))) return false;
+    }
+    return this.isAssignableInner(actual.ret, target.ret, new Set(seenPairs));
+  }
+
+  private objectKeyAllowed(key: string, keyType: TypeNode, depth = 0): boolean {
+    if (depth > 64) return false;
+    let t: TypeNode;
+    try {
+      t = this.expandTypeHead(keyType);
+    } catch {
+      return false;
+    }
+    if (t.kind === 'union') return t.members.some((m) => this.objectKeyAllowed(key, m, depth + 1));
+    if (t.kind === 'prim') {
+      if (t.name === 'any' || t.name === 'string' || t.name === 'word') return true;
+      if (t.name === 'number') return /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(key);
+      return false;
+    }
+    if (t.kind === 'literal') {
+      if (t.valueType === 'string') return key === t.value;
+      if (t.valueType === 'number') return key === String(t.value);
+      return false;
+    }
+    return false;
+  }
+
+  private extractLiteralObjectKeys(keyType: TypeNode, depth = 0): string[] | null {
+    if (depth > 64) return null;
+    let t: TypeNode;
+    try {
+      t = this.expandTypeHead(keyType);
+    } catch {
+      return null;
+    }
+    if (t.kind === 'union') {
+      const out: string[] = [];
+      for (const m of t.members) {
+        const part = this.extractLiteralObjectKeys(m, depth + 1);
+        if (!part) return null;
+        out.push(...part);
+      }
+      return [...new Set(out)];
+    }
+    if (t.kind === 'literal') {
+      if (t.valueType === 'string') return [String(t.value)];
+      if (t.valueType === 'number') return [String(t.value)];
+      return null;
+    }
+    return null;
   }
 
   valueType(v: Value): TypeNode {
@@ -3342,6 +4506,101 @@ export class Compiler {
     if (index >= 0) t.fields.splice(index, 1);
   }
 
+  private valueMatchesLiteral(v: Value, lit: Extract<TypeNode, { kind: 'literal' }>): boolean {
+    if (lit.valueType === 'number') return v.kind === 'num' && Object.is(v.value, lit.value);
+    if (lit.valueType === 'string') return v.kind === 'str' && v.value === lit.value;
+    return v.kind === 'bool' && v.value === lit.value;
+  }
+
+  private runtimeFnParamsMatch(
+    fn: Extract<Value, { kind: 'fn' }>,
+    target: Extract<TypeNode, { kind: 'fn' }>,
+    depth = 0,
+  ): boolean {
+    if (depth > 64) return false;
+    const targetFixed: TypeNode[] = [];
+    let targetVariadic: TypeNode | undefined;
+    for (const p of target.params) {
+      if (p.variadic) targetVariadic = p.type;
+      else targetFixed.push(p.type);
+    }
+    const actualFixed: TypeNode[] = [];
+    let actualVariadic: TypeNode | undefined;
+    let requiredCount = 0;
+    let pushed = 0;
+    if (fn.typeBindings && fn.typeBindings.size > 0) {
+      this.typeParamStack.push(fn.typeBindings);
+      pushed++;
+    }
+    try {
+      for (const p of fn.params) {
+        let pt: TypeNode;
+        try {
+          pt = this.resolveType(p.type);
+        } catch {
+          return false;
+        }
+        if (p.variadic) {
+          actualVariadic = pt;
+        } else {
+          actualFixed.push(pt);
+          if (!p.defaultExpr) requiredCount++;
+        }
+      }
+    } finally {
+      for (let i = 0; i < pushed; i++) this.typeParamStack.pop();
+    }
+    if (requiredCount > targetFixed.length) return false;
+    if (targetVariadic && !actualVariadic) return false;
+    if (!targetVariadic) {
+      const maxTarget = targetFixed.length;
+      if (actualVariadic) {
+        if (requiredCount > maxTarget) return false;
+      } else if (actualFixed.length !== maxTarget) {
+        return false;
+      }
+    }
+    for (let i = 0; i < targetFixed.length; i++) {
+      const actualParam = i < actualFixed.length ? actualFixed[i] : actualVariadic;
+      if (!actualParam) return false;
+      if (!this.isAssignableInner(targetFixed[i], actualParam, new Set<string>())) return false;
+    }
+    if (targetVariadic) {
+      if (!actualVariadic) return false;
+      if (!this.isAssignableInner(targetVariadic, actualVariadic, new Set<string>())) return false;
+    }
+    return true;
+  }
+
+  /** 运行期按类型做递归值域检查（字面量、Record、函数签名、联合）。 */
+  valueMatchesType(v: Value, expected: TypeNode, depth = 0): boolean {
+    if (depth > 64) return false;
+    let t: TypeNode;
+    try {
+      t = this.expandTypeHead(expected);
+    } catch {
+      return false;
+    }
+    if (t.kind === 'prim' && (t.name === 'any' || t.name === 'void')) return true;
+    if (t.kind === 'union') {
+      return t.members.some((m) => this.valueMatchesType(v, m, depth + 1));
+    }
+    if (t.kind === 'literal') return this.valueMatchesLiteral(v, t);
+    if (t.kind === 'record') {
+      if (v.kind !== 'object') return false;
+      for (const [key, val] of v.entries) {
+        if (!this.objectKeyAllowed(key, t.key)) return false;
+        if (!this.valueMatchesType(val, t.value, depth + 1)) return false;
+      }
+      return true;
+    }
+    if (t.kind === 'fn') {
+      if (v.kind === 'fn') return this.runtimeFnParamsMatch(v, t, depth + 1);
+      return false;
+    }
+    return this.isAssignable(this.valueType(v), t);
+  }
+
   checkValue(
     v: Value,
     expected: TypeNode | undefined,
@@ -3353,10 +4612,51 @@ export class Compiler {
       if (!expected) return v;
       // multi 作为整体检查时按数组处理
     }
+    const parts = [context, hint].filter(Boolean);
+    const suffix = parts.length > 0 ? `（${parts.join('；')}）` : '';
+    let resolved: TypeNode | null = null;
+    try {
+      resolved = this.expandTypeHead(expected);
+    } catch {
+      resolved = null;
+    }
+    if (resolved) {
+      if (resolved.kind === 'literal') {
+        if (this.valueMatchesLiteral(v, resolved)) return v;
+        this.fail(
+          `不能将类型 ${this.displayType(this.valueType(v))} 赋值给 ${this.displayType(expected)}${suffix}`,
+          node,
+        );
+      }
+      if (resolved.kind === 'union') {
+        if (this.valueMatchesType(v, resolved)) return v;
+        this.fail(
+          `不能将类型 ${this.displayType(this.valueType(v))} 赋值给 ${this.displayType(expected)}${suffix}`,
+          node,
+        );
+      }
+      if (resolved.kind === 'record' && v.kind === 'object') {
+        for (const [key, val] of v.entries) {
+          if (!this.objectKeyAllowed(key, resolved.key)) {
+            this.fail(
+              `对象键 ${JSON.stringify(key)} 不符合键类型 ${this.displayType(resolved.key)}${suffix}`,
+              node,
+            );
+          }
+          this.checkValue(val, resolved.value, node, context ? `${context}；对象字段 ${key}` : `对象字段 ${key}`);
+        }
+        return v;
+      }
+      if (resolved.kind === 'fn' && v.kind === 'fn') {
+        if (this.runtimeFnParamsMatch(v, resolved)) return v;
+        this.fail(
+          `函数签名不匹配：需要 ${this.displayType(expected)}，得到 ${this.displayType(this.valueType(v))}${suffix}`,
+          node,
+        );
+      }
+    }
     const tv = this.valueType(v);
-    if (!this.isAssignable(tv, expected)) {
-      const parts = [context, hint].filter(Boolean);
-      const suffix = parts.length > 0 ? `（${parts.join('；')}）` : '';
+    if (!this.valueMatchesType(v, expected)) {
       this.fail(
         `不能将类型 ${this.displayType(tv)} 赋值给 ${this.displayType(expected)}${suffix}`,
         node,
@@ -3695,20 +4995,34 @@ export class Compiler {
       case 'object': {
         const expResolved = expected ? this.tryResolve(expected) : null;
         let expectedObj: Extract<TypeNode, { kind: 'object' }> | undefined;
+        let expectedRecord: Extract<TypeNode, { kind: 'record' }> | undefined;
         if (expResolved && expResolved.kind === 'object') {
           expectedObj = expResolved;
+        } else if (expResolved && expResolved.kind === 'record') {
+          expectedRecord = expResolved;
         } else if (expResolved && expResolved.kind === 'union') {
-          const objectMembers = expResolved.members
-            .map((m) => this.tryResolve(m))
-            .filter((m): m is Extract<TypeNode, { kind: 'object' }> => !!m && m.kind === 'object');
+          const resolvedMembers = expResolved.members.map((m) => this.tryResolve(m)).filter((m): m is TypeNode => !!m);
+          const objectMembers = resolvedMembers.filter(
+            (m): m is Extract<TypeNode, { kind: 'object' }> => m.kind === 'object',
+          );
           if (objectMembers.length === 1) expectedObj = objectMembers[0];
+          const recordMembers = resolvedMembers.filter(
+            (m): m is Extract<TypeNode, { kind: 'record' }> => m.kind === 'record',
+          );
+          if (recordMembers.length === 1) expectedRecord = recordMembers[0];
         }
         const expectedFields = expectedObj
           ? new Map(expectedObj.fields.map((field) => [field.name, field.type]))
           : undefined;
         const entries = new Map<string, Value>();
         for (const entry of expr.entries) {
-          const fieldType = expectedFields?.get(entry.key);
+          if (expectedRecord && !this.objectKeyAllowed(entry.key, expectedRecord.key)) {
+            this.fail(
+              `对象键 ${JSON.stringify(entry.key)} 不符合键类型 ${this.displayType(expectedRecord.key)}`,
+              expr,
+            );
+          }
+          const fieldType = expectedFields?.get(entry.key) ?? expectedRecord?.value;
           let fieldValue: Value;
           try {
             fieldValue = this.evalExpr(entry.value, scope, fieldType);
@@ -3744,7 +5058,7 @@ export class Compiler {
         value = {
           kind: 'object',
           entries,
-          type: expectedObj ?? this.inferObjectType(entries),
+          type: expectedRecord ?? expectedObj ?? this.inferObjectType(entries),
         };
         break;
       }
@@ -3783,7 +5097,18 @@ export class Compiler {
         value = this.singleResultValue(raw);
         break;
       }
-      case 'fn':
+      case 'fn': {
+        let expectedFnType: TypeNode | undefined;
+        if (expected) {
+          const eff = this.tryResolve(expected);
+          if (eff && eff.kind === 'fn') expectedFnType = eff;
+          else if (eff && eff.kind === 'union') {
+            const fns = eff.members
+              .map((m) => this.tryResolve(m))
+              .filter((m): m is Extract<TypeNode, { kind: 'fn' }> => !!m && m.kind === 'fn');
+            if (fns.length === 1) expectedFnType = fns[0];
+          }
+        }
         value = {
           kind: 'fn',
           params: expr.params,
@@ -3792,6 +5117,7 @@ export class Compiler {
           closure: scope,
           sourcePath: this.currentFile ?? undefined,
           typeBindings: this.captureTypeBindings(),
+          exprNode: expr,
         };
         if (!this.staticCheckedFns.has(expr)) {
           this.functionRecords.push({
@@ -3799,11 +5125,13 @@ export class Compiler {
             closure: scope,
             sourcePath: this.currentFile ?? null,
             typeBindings: this.captureTypeBindings(),
+            expectedFnType,
           });
         }
         break;
+      }
       case 'typedecl':
-        this.aliases.set(expr.name, expr.typeExpr);
+        this.registerTypeAlias(expr);
         value = NULL_VALUE;
         break;
     }
@@ -3830,10 +5158,51 @@ export class Compiler {
     } catch {
       return;
     }
+    if (binding.value.kind === 'fn') {
+      let singleFn: Extract<TypeNode, { kind: 'fn' }> | null = null;
+      if (expResolved.kind === 'fn') singleFn = expResolved;
+      else if (expResolved.kind === 'union') {
+        const fns = expResolved.members
+          .map((m) => this.tryResolve(m))
+          .filter((m): m is Extract<TypeNode, { kind: 'fn' }> => !!m && m.kind === 'fn');
+        if (fns.length === 1) singleFn = fns[0];
+      }
+      if (singleFn && this.runtimeFnParamsMatch(binding.value, singleFn)) {
+        if (binding.value.exprNode) {
+          const prevFile = this.currentFile;
+          const beforeErrors = this.diagnostics.filter((d) => d.severity === 'error').length;
+          this.currentFile = binding.value.sourcePath ?? this.currentFile;
+          try {
+            const staticEnv = this.staticMakeEnv(null, binding.value.closure);
+            this.staticCheckFunction(
+              binding.value.exprNode,
+              staticEnv,
+              binding.value.sourcePath ?? null,
+              binding.value.typeBindings,
+              binding.value.exprNode,
+              singleFn,
+            );
+          } finally {
+            this.currentFile = prevFile;
+          }
+          if (this.diagnostics.filter((d) => d.severity === 'error').length > beforeErrors) {
+            throw new ReportedCompileError(
+              '函数签名返回值不匹配',
+              node.line ?? 1,
+              node.col ?? 1,
+              node.length ?? 1,
+              this.currentFile ?? undefined,
+              'static',
+            );
+          }
+        }
+        return;
+      }
+    }
     if (!this.isAssignable(effResolved, expResolved)) {
       const hint = this.isUnionType(effResolved) ? '；可先用 typeof(...) 配合 if 收窄类型' : '';
       this.fail(
-        `不能将类型 ${this.displayType(effResolved)} 赋值给 ${this.displayType(expResolved)}（变量 ${name}${hint}）`,
+        `不能将类型 ${this.displayType(effResolved)} 赋值给 ${this.displayType(expected)}（变量 ${name}${hint}）`,
         node,
       );
     }
@@ -3877,6 +5246,9 @@ export class Compiler {
     if (r.kind === 'union') return r.members.some((m) => this.categoryMatchesType(m, category));
     if (r.kind === 'array') return category === 'array';
     if (r.kind === 'object') return category === 'object';
+    if (r.kind === 'record') return category === 'object';
+    if (r.kind === 'fn') return category === 'function';
+    if (r.kind === 'literal') return category === r.valueType;
     if (r.kind === 'prim') {
       if (r.name === 'any') return true;
       return r.name === category;
@@ -4113,10 +5485,11 @@ export class Compiler {
     if (!expected) return false;
     const t = this.tryResolve(expected);
     if (!t) return false;
+    if (t.kind === 'fn') return true;
     if (t.kind === 'prim') return t.name === 'function';
     if (t.kind === 'union') {
       const members = t.members.map((m) => this.tryResolve(m)).filter((m): m is TypeNode => !!m);
-      return members.some((m) => m.kind === 'prim' && m.name === 'function') &&
+      return members.some((m) => m.kind === 'fn' || (m.kind === 'prim' && m.name === 'function')) &&
         !members.some((m) => m.kind === 'prim' && m.name === 'word');
     }
     return false;
@@ -5399,7 +6772,15 @@ export class Compiler {
       const effective = binding.narrowed ?? binding.type;
       const resolved = this.tryResolve(effective);
       if (resolved) {
-        if (resolved.kind === 'object' || resolved.kind === 'modifier') return this.displayType(resolved);
+        if (
+          resolved.kind === 'object' ||
+          resolved.kind === 'modifier' ||
+          resolved.kind === 'fn' ||
+          resolved.kind === 'record' ||
+          resolved.kind === 'literal'
+        ) {
+          return this.displayType(effective);
+        }
         if (
           this.typeParamStack.length > 0 &&
           !(resolved.kind === 'prim' && (resolved.name === 'any' || resolved.name === 'void'))
@@ -5465,6 +6846,25 @@ export class Compiler {
           return v.kind === 'fn' || v.kind === 'builtin' ? v : failCast('function');
       }
     }
+    if (t.kind === 'literal') {
+      const prim: TypeNode = { kind: 'prim', name: t.valueType };
+      const converted = this.castValue(v, prim, node);
+      if (this.valueMatchesLiteral(converted, t)) return converted;
+      return failCast(this.displayType(t));
+    }
+    if (t.kind === 'fn') {
+      if (v.kind === 'fn' && this.runtimeFnParamsMatch(v, t)) return v;
+      return failCast(this.displayType(t));
+    }
+    if (t.kind === 'record') {
+      if (v.kind !== 'object') return failCast(this.displayType(t));
+      const entries = new Map<string, Value>();
+      for (const [key, val] of v.entries) {
+        if (!this.objectKeyAllowed(key, t.key)) return failCast(this.displayType(t));
+        entries.set(key, this.castValue(val, t.value, node));
+      }
+      return { kind: 'object', entries, type: t };
+    }
     if (t.kind === 'object') {
       if (v.kind !== 'object') return failCast(this.displayType(t));
       return { ...v, type: t };
@@ -5475,7 +6875,7 @@ export class Compiler {
       return { kind: 'array', items, elemType: this.resolveType(t.elem), fixedLen: t.length };
     }
     if (t.kind === 'union') {
-      if (this.isAssignable(this.valueType(v), t)) return v;
+      if (this.valueMatchesType(v, t)) return v;
       for (const member of t.members) {
         try {
           return this.castValue(v, member, node);

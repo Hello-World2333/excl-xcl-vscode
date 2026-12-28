@@ -1266,3 +1266,42 @@ test('EXCL LSP: multi-token macros highlight the whole key as macro', async () =
     await client.close();
   }
 });
+
+test('EXCL LSP: generic, recursive, literal, fn and Record types stay highlighted and complete', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-type-system.excl').href;
+    const text = `type<T>(T[])("List")
+type<{value:number next:Node|null}>("Node")
+k:Record<"a"|"b" number>={a=1 b=2}
+f:fn(number number)->number=fn(x:number y:number { return(1) })
+print($k.)
+`;
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const symbols = await client.request('textDocument/documentSymbol', { textDocument: { uri } });
+    const names = symbols.map((s) => s.name);
+    assert.ok(names.includes('List'), JSON.stringify(names));
+    assert.ok(names.includes('Node'), JSON.stringify(names));
+
+    const completion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 4, character: 'print($k.'.length },
+    });
+    const labels = completion.items.map((item) => item.label).sort();
+    assert.deepEqual(labels, ['a', 'b']);
+
+    const legend = client.initializeResult.capabilities.semanticTokensProvider?.legend;
+    const semantic = await client.request('textDocument/semanticTokens/full', { textDocument: { uri } });
+    const tokens = decodeSemanticTokens(semantic, legend.tokenTypes);
+    const at = (line, word) => tokens.find((t) => t.line === line && t.character === text.split('\n')[line].indexOf(word) && t.type === 'type');
+    assert.ok(at(2, 'Record'), JSON.stringify(tokens.filter((t) => t.line === 2)));
+    assert.ok(at(2, '"a"'), JSON.stringify(tokens.filter((t) => t.line === 2)));
+    assert.ok(at(3, 'fn'), JSON.stringify(tokens.filter((t) => t.line === 3)));
+  } finally {
+    await client.close();
+  }
+});
