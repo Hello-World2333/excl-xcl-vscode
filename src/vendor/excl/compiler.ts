@@ -170,6 +170,20 @@ const PRIMITIVES = new Set<string>([
  * 值
  * ================================================================== */
 
+export interface FnValue {
+  kind: 'fn';
+  params: Param[];
+  typeParams?: string[];
+  body: Stmt[];
+  closure: Scope;
+  debugName?: string;
+  sourcePath?: string;
+  typeBindings?: Map<string, TypeNode>;
+  exprNode?: Extract<Expr, { kind: 'fn' }>;
+  /** 同名同作用域的多个函数定义组成重载集合；列表中的候选自身不再嵌套 overloads。 */
+  overloads?: FnValue[];
+}
+
 export type Value =
   | { kind: 'word'; name: string; modifierType?: TypeNode }
   | { kind: 'num'; value: number; raw: string; literal: boolean }
@@ -177,7 +191,7 @@ export type Value =
   | { kind: 'bool'; value: boolean }
   | { kind: 'null' }
   | { kind: 'array'; items: Value[]; elemType: TypeNode; fixedLen?: number }
-  | { kind: 'fn'; params: Param[]; typeParams?: string[]; body: Stmt[]; closure: Scope; debugName?: string; sourcePath?: string; typeBindings?: Map<string, TypeNode>; exprNode?: Extract<Expr, { kind: 'fn' }> }
+  | FnValue
   | { kind: 'builtin'; name: string }
   | { kind: 'object'; entries: Map<string, Value>; type?: TypeNode }
   | { kind: 'multi'; items: Value[] };
@@ -1737,6 +1751,16 @@ interface StaticFnMeta {
   params: Param[];
   typeParams?: string[];
   body: Stmt[];
+  /** 同名重载集合；候选自身不再嵌套 overloads。 */
+  overloads?: StaticFnMeta[];
+}
+
+function fnOverloadList(fn: FnValue): FnValue[] {
+  return fn.overloads && fn.overloads.length > 0 ? fn.overloads : [fn];
+}
+
+function staticOverloadList(meta: StaticFnMeta): StaticFnMeta[] {
+  return meta.overloads && meta.overloads.length > 0 ? meta.overloads : [meta];
 }
 
 interface StaticBinding {
@@ -1883,6 +1907,8 @@ export class Compiler {
   private functionRecords: { expr: Extract<Expr, { kind: 'fn' }>; closure: Scope; sourcePath: string | null; typeBindings?: Map<string, TypeNode>; expectedFnType?: TypeNode }[] = [];
   private staticCheckedFns = new WeakSet<object>();
   private staticCheckedFnSignatures = new WeakMap<object, Set<string>>();
+  /** 重载候选试匹配期间临时屏蔽静态诊断；选定候选/最终报错时再正常输出。 */
+  private staticTrialDepth = 0;
   private staticExpectedReturnStack: TypeNode[] = [];
   private missingDollarIdents = new WeakSet<object>();
   /** #include 展开后的行号 → 原始文件/行号映射。 */
@@ -2164,19 +2190,24 @@ export class Compiler {
         ? this.valueType(binding.value)
         : binding.narrowed ?? binding.type;
     if (binding.value.kind === 'fn') {
-      return {
-        type,
-        fn: {
-          params: binding.value.params,
-          typeParams: binding.value.typeParams,
-          body: binding.value.body,
-        },
-      };
+      return { type, fn: this.staticMetaFromRuntimeFn(binding.value) };
     }
     if (binding.value.kind === 'builtin') {
       return { type, builtin: binding.value.name };
     }
     return { type };
+  }
+
+  staticMetaFromRuntimeFn(fn: FnValue): StaticFnMeta {
+    const meta: StaticFnMeta = {
+      params: fn.params,
+      typeParams: fn.typeParams,
+      body: fn.body,
+    };
+    if (fn.overloads && fn.overloads.length > 0) {
+      meta.overloads = fn.overloads.map((item) => this.staticMetaFromRuntimeFn(item));
+    }
+    return meta;
   }
 
   staticLookup(env: StaticEnv, name: string): { binding: StaticBinding; env: StaticEnv } | null {
@@ -2192,6 +2223,7 @@ export class Compiler {
   }
 
   staticError(message: string, node: SourceLoc, file: string | null): void {
+    if (this.staticTrialDepth > 0) return;
     const line = node.line ?? 1;
     const col = node.col ?? 1;
     const length = Math.max(1, node.length ?? 1);
@@ -2213,7 +2245,7 @@ export class Compiler {
   }
 
   staticWarn(message: string, node: SourceLoc, file: string | null): void {
-    if (this.disableWarnings) return;
+    if (this.disableWarnings || this.staticTrialDepth > 0) return;
     const line = node.line ?? 1;
     const col = node.col ?? 1;
     const length = Math.max(1, node.length ?? 1);
@@ -2301,6 +2333,7 @@ export class Compiler {
     key: object,
     expectedFnType?: TypeNode,
   ): void {
+    if (this.staticTrialDepth > 0) return; // 试匹配不检查函数体，也不记录已检查签名
     const sigKey = expectedFnType ? `expected:${this.typeKey(expectedFnType)}` : 'plain';
     const doneSigs = this.staticCheckedFnSignatures.get(key);
     if (doneSigs?.has(sigKey)) return;
@@ -2473,6 +2506,56 @@ export class Compiler {
     }
   }
 
+  overloadTypeKey(t: TypeNode, typeParams: string[], seen: Set<string> = new Set()): string {
+    if (t.kind === 'alias' && typeParams.includes(t.name) && !(t.args && t.args.length > 0)) {
+      return `tp${typeParams.indexOf(t.name)}`;
+    }
+    let cur = t;
+    if (cur.kind === 'alias') {
+      const resolved = this.tryResolve(cur);
+      if (resolved) cur = resolved;
+    }
+    const rawKey = this.typeKey(cur);
+    if (seen.has(rawKey)) return 'rec';
+    const nextSeen = new Set(seen);
+    nextSeen.add(rawKey);
+    switch (cur.kind) {
+      case 'array':
+        return `arr:${cur.length ?? ''}<${this.overloadTypeKey(cur.elem, typeParams, nextSeen)}>`;
+      case 'union':
+        return `union<${cur.members.map((m) => this.overloadTypeKey(m, typeParams, nextSeen)).join('|')}>`;
+      case 'object':
+        return `obj{${cur.fields
+          .map((f) => `${JSON.stringify(f.name)}:${this.overloadTypeKey(f.type, typeParams, nextSeen)}`)
+          .join(',')}}`;
+      case 'record':
+        return `rec<${this.overloadTypeKey(cur.key, typeParams, nextSeen)},${this.overloadTypeKey(cur.value, typeParams, nextSeen)}>`;
+      case 'fn':
+        return `fn<${cur.params
+          .map((p) => `${p.variadic ? '...' : ''}${this.overloadTypeKey(p.type, typeParams, nextSeen)}`)
+          .join(',')}=>${this.overloadTypeKey(cur.ret, typeParams, nextSeen)}>`;
+      default:
+        return rawKey;
+    }
+  }
+
+  overloadSignatureKey(meta: StaticFnMeta): string {
+    const typeParams = meta.typeParams ?? [];
+    return meta.params
+      .map((p) => `${p.variadic ? '...' : ''}${this.overloadTypeKey(p.type, typeParams)}`)
+      .join('|');
+  }
+
+  fnSignatureLabel(name: string | undefined, meta: StaticFnMeta): string {
+    const params = meta.params
+      .map((p) => {
+        const resolved = this.tryResolve(p.type) ?? p.type;
+        return `${p.variadic ? '...' : ''}${this.displayType(resolved)}${p.defaultExpr ? '?' : ''}`;
+      })
+      .join(' ');
+    return `${name ?? 'fn'}(${params})`;
+  }
+
   staticCheckValueAssign(name: string, expr: Expr, env: StaticEnv, file: string | null): void {
     const found = this.staticLookup(env, name);
     if (found) {
@@ -2493,6 +2576,32 @@ export class Compiler {
       }
       const info = this.staticInferExpr(expr, env, found.binding.type, file);
       this.staticCheckCompatible(info, expr, found.binding.type, `变量 ${name}`, file);
+      const rt = this.tryResolve(found.binding.type);
+      const genericFnBinding = !!rt && rt.kind === 'prim' && rt.name === 'function';
+      if (genericFnBinding && expr.kind === 'fn' && info.fn) {
+        if (found.binding.fn && !found.binding.builtin) {
+          const existing = staticOverloadList(found.binding.fn);
+          const dup = existing.find(
+            (candidate) => this.overloadSignatureKey(candidate) === this.overloadSignatureKey(info.fn!),
+          );
+          if (dup) {
+            this.staticError(
+              `函数 ${name} 已存在相同签名的重载：${this.fnSignatureLabel(name, info.fn)}`,
+              expr,
+              file,
+            );
+          } else {
+            const merged: StaticFnMeta = { ...existing[0], overloads: [...existing, info.fn] };
+            found.binding.fn = merged;
+          }
+        } else {
+          found.binding.fn = info.fn;
+          found.binding.builtin = undefined;
+        }
+      } else if (genericFnBinding && info.fn) {
+        found.binding.fn = info.fn;
+        found.binding.builtin = undefined;
+      }
       return;
     }
     const info = this.staticInferExpr(expr, env, undefined, file);
@@ -2684,6 +2793,9 @@ export class Compiler {
     meta: StaticFnMeta,
     target: Extract<TypeNode, { kind: 'fn' }>,
   ): boolean {
+    if (meta.overloads && meta.overloads.length > 0) {
+      return meta.overloads.some((candidate) => this.staticFnMetaCompatible(candidate, target));
+    }
     if (meta.typeParams && meta.typeParams.length > 0) return true;
     const actualFixed: TypeNode[] = [];
     let actualVariadic: TypeNode | undefined;
@@ -3109,12 +3221,246 @@ export class Compiler {
     return { type: this.staticAnyType() };
   }
 
+  staticValueMatchesParam(info: StaticValue, expected: TypeNode): boolean {
+    const exp = this.tryResolve(expected) ?? expected;
+    if (exp.kind === 'union') {
+      return exp.members.some((member) => this.staticValueMatchesParam(info, member));
+    }
+    if (exp.kind === 'modifier' && info.literalWord !== undefined) {
+      return (exp.values ?? MODIFIER_WORDS).includes(info.literalWord);
+    }
+    if (exp.kind === 'prim' && exp.name === 'word' && info.literalNumRaw !== undefined) {
+      const canon = info.literalNumRaw.replace(/^\+/, '').replace(/e-(\d+)$/i, 'en$1');
+      if (/^[0-6]$/.test(canon) || /^[0-6]e[n]?[0-9]+$/i.test(canon)) return true;
+    }
+    return this.staticValueMatchesTarget(info, exp);
+  }
+
+  staticTypeStructureScore(t: TypeNode, depth = 0): number {
+    if (depth > 16) return 0;
+    const cur = this.tryResolve(t) ?? t;
+    switch (cur.kind) {
+      case 'prim':
+        if (cur.name === 'any' || cur.name === 'void') return 0;
+        if (cur.name === 'object' || cur.name === 'function') return 10;
+        if (cur.name === 'word') return 12;
+        return 16;
+      case 'modifier':
+        return 20;
+      case 'literal':
+        return 30;
+      case 'union':
+        return Math.max(0, ...cur.members.map((m) => this.staticTypeStructureScore(m, depth + 1))) - 2;
+      case 'array':
+        return 12 + (cur.length !== undefined ? 8 : 0) + this.staticTypeStructureScore(cur.elem, depth + 1);
+      case 'object':
+        return 18 + cur.fields.length * 5 +
+          (cur.fields.length > 0
+            ? cur.fields.reduce((sum, f) => sum + this.staticTypeStructureScore(f.type, depth + 1), 0) / cur.fields.length
+            : 0);
+      case 'record':
+        return 16 + this.staticTypeStructureScore(cur.key, depth + 1) + this.staticTypeStructureScore(cur.value, depth + 1);
+      case 'fn':
+        return 20 + cur.params.length * 3;
+      default:
+        return 0;
+    }
+  }
+
+  staticOverloadParamScore(
+    info: StaticValue,
+    argExpr: Expr,
+    paramType: TypeNode,
+    depth = 0,
+  ): number {
+    if (depth > 16) return 0;
+    const cur = this.tryResolve(paramType) ?? paramType;
+    switch (cur.kind) {
+      case 'prim':
+        if (cur.name === 'any' || cur.name === 'void') return 0;
+        if (cur.name === 'word') {
+          if (argExpr.kind === 'num') return 15;
+          const rt = this.tryResolve(info.type);
+          if (rt && rt.kind === 'prim' && rt.name === 'word') return 30;
+          if (info.literalWord !== undefined) return 28;
+          return 12;
+        }
+        if (cur.name === 'number' || cur.name === 'string' || cur.name === 'bool' || cur.name === 'null') {
+          return 30;
+        }
+        if (cur.name === 'function') return info.fn || info.builtin ? 32 : 10;
+        return 10;
+      case 'literal':
+        return this.staticValueMatchesTarget(info, cur) ? 100 : 0;
+      case 'modifier':
+        if (info.literalWord !== undefined && (cur.values ?? MODIFIER_WORDS).includes(info.literalWord)) return 65;
+        return 18;
+      case 'union': {
+        let best = 0;
+        for (const member of cur.members) {
+          if (this.staticValueMatchesParam(info, member)) {
+            best = Math.max(best, this.staticOverloadParamScore(info, argExpr, member, depth + 1));
+          }
+        }
+        return Math.max(0, best - 3);
+      }
+      case 'array':
+        return 22 + (cur.length !== undefined ? 10 : 0) + this.staticTypeStructureScore(cur.elem, depth + 1) * 0.25;
+      case 'object':
+        return 24 + cur.fields.length * 6 +
+          (cur.fields.length > 0
+            ? cur.fields.reduce((sum, f) => sum + this.staticTypeStructureScore(f.type, depth + 1), 0) / cur.fields.length * 0.25
+            : 0);
+      case 'record':
+        return 22 + this.staticTypeStructureScore(cur.value, depth + 1) * 0.25;
+      case 'fn':
+        return 28 + cur.params.length * 4;
+      default:
+        return 0;
+    }
+  }
+
+  staticTryOverloadCandidate(
+    meta: StaticFnMeta,
+    call: Extract<Expr, { kind: 'call' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): { meta: StaticFnMeta; subst: Map<string, TypeNode>; paramTypes: TypeNode[]; argInfos: StaticValue[]; score: number } | null {
+    const typeParamNames = meta.typeParams ?? [];
+    if (call.typeArgs) {
+      if (typeParamNames.length === 0 || call.typeArgs.length !== typeParamNames.length) return null;
+    }
+    const params = meta.params;
+    let variadicIndex = -1;
+    for (let i = 0; i < params.length; i++) {
+      if (params[i].variadic) {
+        variadicIndex = i;
+        break;
+      }
+    }
+    const hasCallArg = call.args.some((a) => a.kind === 'call');
+    if (!hasCallArg) {
+      let maxRequired = 0;
+      for (let i = 0; i < params.length; i++) {
+        if (!params[i].variadic && !params[i].defaultExpr) maxRequired = i + 1;
+      }
+      if (call.args.length < maxRequired) return null;
+      if (variadicIndex < 0 && call.args.length > params.length) return null;
+    }
+    const subst = new Map<string, TypeNode>();
+    if (call.typeArgs) {
+      for (let i = 0; i < typeParamNames.length; i++) {
+        const argType = call.typeArgs[i];
+        if (argType) {
+          const resolved = this.staticResolveTypeSafe(argType, call, file);
+          subst.set(typeParamNames[i], resolved ?? this.staticAnyType());
+        }
+      }
+    }
+    for (const tp of typeParamNames) {
+      if (!subst.has(tp)) subst.set(tp, this.staticAnyType());
+    }
+    this.typeParamStack.push(subst);
+    try {
+      const paramTypes: TypeNode[] = [];
+      for (const p of params) {
+        paramTypes.push(this.staticResolveTypeSafe(p.type, p, file) ?? this.staticAnyType());
+      }
+      let score = 0;
+      const argInfos: StaticValue[] = [];
+      for (let i = 0; i < call.args.length; i++) {
+        const slot = variadicIndex >= 0 && i >= variadicIndex ? variadicIndex : i;
+        const pt = slot < paramTypes.length ? paramTypes[slot] : undefined;
+        const arg = call.args[i];
+        this.staticTrialDepth++;
+        let info: StaticValue;
+        try {
+          info = this.staticInferExpr(arg, env, pt, file);
+        } finally {
+          this.staticTrialDepth--;
+        }
+        if (pt && !this.staticValueMatchesParam(info, pt)) return null;
+        argInfos.push(info);
+        if (pt) score += this.staticOverloadParamScore(info, arg, pt);
+      }
+      score -= typeParamNames.length > 0 ? 4 : 0;
+      score -= variadicIndex >= 0 ? 8 : 0;
+      score -= params.filter((p) => p.defaultExpr).length * 2;
+      return { meta, subst, paramTypes, argInfos, score };
+    } catch {
+      return null;
+    } finally {
+      this.typeParamStack.pop();
+    }
+  }
+
+  staticCheckOverloadCall(
+    candidates: StaticFnMeta[],
+    call: Extract<Expr, { kind: 'call' }>,
+    env: StaticEnv,
+    file: string | null,
+  ): StaticValue {
+    const fnName = call.callee.kind === 'ident' || call.callee.kind === 'var'
+      ? call.callee.name
+      : undefined;
+    const labels = candidates.map((candidate) => this.fnSignatureLabel(fnName, candidate));
+    if (call.typeArgs && candidates.every((candidate) => !(candidate.typeParams && candidate.typeParams.length > 0))) {
+      this.staticError('该函数不是泛型函数，不能提供类型参数', call.callee, file);
+      for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
+      return { type: this.staticAnyType() };
+    }
+    const trials: { meta: StaticFnMeta; subst: Map<string, TypeNode>; paramTypes: TypeNode[]; argInfos: StaticValue[]; score: number }[] = [];
+    for (const candidate of candidates) {
+      const trial = this.staticTryOverloadCandidate(candidate, call, env, file);
+      if (trial) trials.push(trial);
+    }
+    if (trials.length === 0) {
+      const argInfos = call.args.map((arg) => this.staticInferExpr(arg, env, undefined, file));
+      const argText = argInfos
+        .map((info) => this.displayType(this.tryResolve(info.type) ?? info.type))
+        .join(' ');
+      const fnText = fnName ? `函数 ${fnName}` : '函数值';
+      this.staticError(
+        `${fnText} 没有匹配的重载：参数 (${argText})（候选：${labels.join('、')}）`,
+        call,
+        file,
+      );
+      return { type: this.staticAnyType() };
+    }
+    const maxScore = Math.max(...trials.map((t) => t.score));
+    const top = trials.filter((t) => t.score === maxScore);
+    if (top.length > 1) {
+      const uncertain = call.args.some((a) => a.kind === 'call') ||
+        top.every((t) => t.argInfos.some((info) => {
+          const rt = this.tryResolve(info.type);
+          return !!rt && rt.kind === 'prim' && rt.name === 'any';
+        }));
+      if (uncertain) {
+        for (const arg of call.args) this.staticInferExpr(arg, env, undefined, file);
+        return { type: this.staticAnyType() };
+      }
+      const tiedLabels = top.map((t) => this.fnSignatureLabel(fnName, t.meta));
+      const argText = top[0].argInfos
+        .map((info) => this.displayType(this.tryResolve(info.type) ?? info.type))
+        .join(' ');
+      this.staticError(
+        `函数 ${fnName ?? '值'} 的重载调用有歧义：参数 (${argText}) 同时匹配 ${tiedLabels.join('、')}`,
+        call,
+        file,
+      );
+      return { type: this.staticAnyType() };
+    }
+    return this.staticCheckUserCall(top[0].meta, call, env, file);
+  }
+
   staticCheckUserCall(
     meta: StaticFnMeta,
     call: Extract<Expr, { kind: 'call' }>,
     env: StaticEnv,
     file: string | null,
   ): StaticValue {
+    const overloads = staticOverloadList(meta);
+    if (overloads.length > 1) return this.staticCheckOverloadCall(overloads, call, env, file);
     const typeParamNames = meta.typeParams ?? [];
     if (call.typeArgs) {
       if (typeParamNames.length === 0) {
@@ -4518,6 +4864,9 @@ export class Compiler {
     depth = 0,
   ): boolean {
     if (depth > 64) return false;
+    if (fn.overloads && fn.overloads.length > 0) {
+      return fn.overloads.some((candidate) => this.runtimeFnParamsMatch(candidate, target, depth + 1));
+    }
     const targetFixed: TypeNode[] = [];
     let targetVariadic: TypeNode | undefined;
     for (const p of target.params) {
@@ -4796,6 +5145,30 @@ export class Compiler {
       ? `变量 ${name} 的类型已由首次赋值推导为 ${this.displayType(existing.type)}；如需改绑为其他类型，请使用遮蔽赋值 ${name}:=...`
       : '';
     const existingResolved = this.resolveType(existing.type);
+    // 同一作用域内对通用 function 绑定重复赋 fn 字面量时累积为重载集合；固定函数签名类型不做重载。
+    if (
+      expr.kind === 'fn' &&
+      existing.value.kind === 'fn' &&
+      existingResolved.kind === 'prim' &&
+      existingResolved.name === 'function'
+    ) {
+      const incoming = this.evalExpr(expr, scope, existing.type) as FnValue;
+      const base = fnOverloadList(existing.value);
+      const incomingMeta = this.staticMetaFromRuntimeFn(incoming);
+      const incomingKey = this.overloadSignatureKey(incomingMeta);
+      const duplicate = base.some(
+        (item) => this.overloadSignatureKey(this.staticMetaFromRuntimeFn(item)) === incomingKey,
+      );
+      if (duplicate) {
+        this.fail(
+          `函数 ${name} 已存在相同签名的重载：${this.fnSignatureLabel(name, incomingMeta)}`,
+          expr,
+        );
+      }
+      const merged: FnValue = { ...existing.value, overloads: [...base, incoming] };
+      scope.assign(name, merged, existing.type);
+      return;
+    }
     const simple =
       expr.kind === 'var' ||
       expr.kind === 'ident' ||
@@ -5167,19 +5540,22 @@ export class Compiler {
           .filter((m): m is Extract<TypeNode, { kind: 'fn' }> => !!m && m.kind === 'fn');
         if (fns.length === 1) singleFn = fns[0];
       }
-      if (singleFn && this.runtimeFnParamsMatch(binding.value, singleFn)) {
-        if (binding.value.exprNode) {
+      const matchedFn = singleFn
+        ? fnOverloadList(binding.value).find((item) => this.runtimeFnParamsMatch(item, singleFn))
+        : null;
+      if (singleFn && matchedFn) {
+        if (matchedFn.exprNode) {
           const prevFile = this.currentFile;
           const beforeErrors = this.diagnostics.filter((d) => d.severity === 'error').length;
-          this.currentFile = binding.value.sourcePath ?? this.currentFile;
+          this.currentFile = matchedFn.sourcePath ?? this.currentFile;
           try {
-            const staticEnv = this.staticMakeEnv(null, binding.value.closure);
+            const staticEnv = this.staticMakeEnv(null, matchedFn.closure);
             this.staticCheckFunction(
-              binding.value.exprNode,
+              matchedFn.exprNode,
               staticEnv,
-              binding.value.sourcePath ?? null,
-              binding.value.typeBindings,
-              binding.value.exprNode,
+              matchedFn.sourcePath ?? null,
+              matchedFn.typeBindings,
+              matchedFn.exprNode,
               singleFn,
             );
           } finally {
@@ -5658,7 +6034,337 @@ export class Compiler {
     return undefined;
   }
 
+  runtimeNumberLiteralWord(v: Value): string | null {
+    if (v.kind !== 'num' || !v.literal) return null;
+    const canon = v.raw.replace(/^\+/, '').replace(/e-(\d+)$/i, 'en$1');
+    if (/^[0-6]$/.test(canon) || /^[0-6]e[n]?[0-9]+$/i.test(canon)) return canon;
+    return null;
+  }
+
+  /** 按候选参数类型做上下文转换；不兼容返回 null，不产生诊断。 */
+  tryCoerceParamValue(v: Value, expected: TypeNode, node?: Expr, depth = 0): Value | null {
+    if (depth > 64) return null;
+    let cur: TypeNode;
+    try {
+      cur = this.expandTypeHead(expected);
+    } catch {
+      return null;
+    }
+    if (cur.kind === 'prim' && (cur.name === 'any' || cur.name === 'void')) return v;
+    if (cur.kind === 'union') {
+      for (const member of cur.members) {
+        const coerced = this.tryCoerceParamValue(v, member, node, depth + 1);
+        if (coerced) return coerced;
+      }
+      return null;
+    }
+    if (cur.kind === 'literal') return this.valueMatchesLiteral(v, cur) ? v : null;
+    if (cur.kind === 'modifier') {
+      if (v.kind !== 'word') return null;
+      const allowed = cur.values ?? MODIFIER_WORDS;
+      const fromLiteralNode = !node || node.kind === 'ident' || node.kind === 'word';
+      if (fromLiteralNode && allowed.includes(v.name)) return { ...v, modifierType: cur };
+      if (v.modifierType) {
+        const existing = this.tryResolve(v.modifierType);
+        if (
+          existing &&
+          existing.kind === 'modifier' &&
+          (existing.values ?? MODIFIER_WORDS).every((word) => allowed.includes(word))
+        ) {
+          return { ...v, modifierType: cur };
+        }
+      }
+      return null;
+    }
+    if (cur.kind === 'prim' && cur.name === 'word') {
+      if (v.kind === 'word') return v;
+      const canon = this.runtimeNumberLiteralWord(v);
+      return canon !== null ? { kind: 'word', name: canon } : null;
+    }
+    if (cur.kind === 'prim' && cur.name === 'function') {
+      if (v.kind === 'fn' || v.kind === 'builtin') return v;
+      if (
+        v.kind === 'word' &&
+        (!node || node.kind === 'ident' || node.kind === 'word') &&
+        BUILTINS.has(v.name)
+      ) {
+        return { kind: 'builtin', name: v.name };
+      }
+      return null;
+    }
+    if (cur.kind === 'prim' && cur.name === 'object') return v.kind === 'object' ? v : null;
+    if (cur.kind === 'array') {
+      if (v.kind !== 'array') return null;
+      if (cur.length !== undefined && v.items.length !== cur.length) return null;
+      const items: Value[] = [];
+      for (const item of v.items) {
+        const coerced = this.tryCoerceParamValue(item, cur.elem, undefined, depth + 1);
+        if (!coerced) return null;
+        items.push(coerced);
+      }
+      return {
+        kind: 'array',
+        items,
+        elemType: cur.elem,
+        fixedLen: cur.length ?? v.fixedLen,
+      };
+    }
+    if (cur.kind === 'record') {
+      if (v.kind !== 'object') return null;
+      const entries = new Map<string, Value>();
+      for (const [key, val] of v.entries) {
+        if (!this.objectKeyAllowed(key, cur.key)) return null;
+        const coerced = this.tryCoerceParamValue(val, cur.value, undefined, depth + 1);
+        if (!coerced) return null;
+        entries.set(key, coerced);
+      }
+      return { kind: 'object', entries, type: cur };
+    }
+    if (cur.kind === 'object') {
+      if (v.kind !== 'object') return null;
+      const entries = new Map<string, Value>(v.entries);
+      for (const field of cur.fields) {
+        if (!entries.has(field.name)) return null;
+        const coerced = this.tryCoerceParamValue(entries.get(field.name)!, field.type, undefined, depth + 1);
+        if (!coerced) return null;
+        entries.set(field.name, coerced);
+      }
+      return { kind: 'object', entries, type: cur };
+    }
+    if (cur.kind === 'fn') {
+      if (v.kind === 'fn' && this.runtimeFnParamsMatch(v, cur, depth + 1)) return v;
+      return null;
+    }
+    return this.valueMatchesType(v, cur) ? v : null;
+  }
+
+  runtimeOverloadParamScore(v: Value, paramType: TypeNode, depth = 0): number {
+    if (depth > 16) return 0;
+    let cur: TypeNode;
+    try {
+      cur = this.expandTypeHead(paramType);
+    } catch {
+      return 0;
+    }
+    switch (cur.kind) {
+      case 'prim':
+        if (cur.name === 'any' || cur.name === 'void') return 0;
+        if (cur.name === 'word') {
+          if (v.kind === 'num' && v.literal) return 15;
+          return v.kind === 'word' ? 30 : 12;
+        }
+        if (cur.name === 'number') return v.kind === 'num' ? 30 : 0;
+        if (cur.name === 'string') return v.kind === 'str' ? 30 : 0;
+        if (cur.name === 'bool') return v.kind === 'bool' ? 30 : 0;
+        if (cur.name === 'null') return v.kind === 'null' ? 30 : 0;
+        if (cur.name === 'function') return v.kind === 'fn' || v.kind === 'builtin' ? 32 : 10;
+        return 10;
+      case 'literal':
+        return this.valueMatchesLiteral(v, cur) ? 100 : 0;
+      case 'modifier':
+        return v.kind === 'word' && (cur.values ?? MODIFIER_WORDS).includes(v.name) ? 65 : 18;
+      case 'union': {
+        let best = 0;
+        for (const member of cur.members) {
+          if (this.tryCoerceParamValue(v, member, undefined, 0)) {
+            best = Math.max(best, this.runtimeOverloadParamScore(v, member, depth + 1));
+          }
+        }
+        return Math.max(0, best - 3);
+      }
+      case 'array':
+        if (v.kind === 'array') {
+          const elemScore = v.items.length > 0
+            ? v.items.reduce((sum, item) => sum + this.runtimeOverloadParamScore(item, cur.elem, depth + 1), 0) / v.items.length
+            : 0;
+          return 22 + (cur.length !== undefined ? 10 : 0) + elemScore * 0.25;
+        }
+        return 0;
+      case 'object': {
+        let fieldScore = 0;
+        if (v.kind === 'object') {
+          const scores = cur.fields.map((field) =>
+            v.entries.has(field.name)
+              ? this.runtimeOverloadParamScore(v.entries.get(field.name)!, field.type, depth + 1)
+              : 0,
+          );
+          if (scores.length > 0) fieldScore = scores.reduce((a, b) => a + b, 0) / scores.length;
+        }
+        return 24 + cur.fields.length * 6 + fieldScore * 0.25;
+      }
+      case 'record':
+        if (v.kind === 'object') {
+          const vals = [...v.entries.values()];
+          const avg = vals.length > 0
+            ? vals.reduce((sum, val) => sum + this.runtimeOverloadParamScore(val, cur.value, depth + 1), 0) / vals.length
+            : 0;
+          return 22 + avg * 0.25;
+        }
+        return 0;
+      case 'fn':
+        return 28 + cur.params.length * 4;
+      default:
+        return 0;
+    }
+  }
+
+  evalOverloadedArgs(
+    call: Extract<Expr, { kind: 'call' }>,
+    scope: Scope,
+  ): { value: Value; node: Expr }[] {
+    const out: { value: Value; node: Expr }[] = [];
+    for (const argNode of call.args) {
+      let values: Value[];
+      if (argNode.kind === 'call') {
+        values = this.flattenMultiValues(this.evalCallRaw(argNode, scope, undefined));
+      } else {
+        const v = this.evalExpr(argNode, scope, undefined);
+        values = v.kind === 'multi' ? v.items.slice() : [v];
+      }
+      for (const value of values) out.push({ value, node: argNode });
+    }
+    return out;
+  }
+
+  matchRuntimeOverloadCandidate(
+    fn: FnValue,
+    call: Extract<Expr, { kind: 'call' }>,
+    evaluated: { value: Value; node: Expr }[],
+    explicitTypeArgs?: TypeNode[],
+  ): { fn: FnValue; subst?: Map<string, TypeNode>; values: Value[]; score: number } | null {
+    const typeParams = fn.typeParams ?? [];
+    if (call.typeArgs) {
+      if (typeParams.length === 0 || !explicitTypeArgs || explicitTypeArgs.length !== typeParams.length) return null;
+    }
+    const subst = new Map<string, TypeNode>();
+    if (explicitTypeArgs) {
+      for (let i = 0; i < typeParams.length; i++) subst.set(typeParams[i], explicitTypeArgs[i]);
+    } else if (typeParams.length > 0) {
+      const typeSet = new Set(typeParams);
+      const inferred = new Map<string, TypeNode>();
+      let ai = 0;
+      for (const p of fn.params) {
+        if (p.variadic) {
+          for (; ai < evaluated.length; ai++) {
+            this.inferTypeParams(p.type, this.valueType(evaluated[ai].value), typeSet, inferred);
+          }
+        } else if (ai < evaluated.length) {
+          this.inferTypeParams(p.type, this.valueType(evaluated[ai].value), typeSet, inferred);
+          ai++;
+        }
+      }
+      const missing = typeParams.filter((name) => !inferred.has(name));
+      if (missing.length > 0) return null;
+      for (const [name, type] of inferred) subst.set(name, type);
+    }
+    const params = fn.params;
+    let variadicIndex = -1;
+    for (let i = 0; i < params.length; i++) {
+      if (params[i].variadic) {
+        variadicIndex = i;
+        break;
+      }
+    }
+    let maxRequired = 0;
+    for (let i = 0; i < params.length; i++) {
+      if (!params[i].variadic && !params[i].defaultExpr) maxRequired = i + 1;
+    }
+    if (evaluated.length < maxRequired) return null;
+    if (variadicIndex < 0 && evaluated.length > params.length) return null;
+
+    this.typeParamStack.push(subst);
+    try {
+      const values: Value[] = [];
+      let score = 0;
+      for (let i = 0; i < evaluated.length; i++) {
+        const slot = variadicIndex >= 0 && i >= variadicIndex ? variadicIndex : i;
+        if (slot >= params.length) return null;
+        let pType = this.resolveType(params[slot].type);
+        if (subst.size > 0) pType = this.substituteTypeNode(pType, subst);
+        const coerced = this.tryCoerceParamValue(evaluated[i].value, pType, evaluated[i].node);
+        if (!coerced) return null;
+        values.push(coerced);
+        score += this.runtimeOverloadParamScore(evaluated[i].value, pType);
+      }
+      score -= typeParams.length > 0 ? 4 : 0;
+      score -= variadicIndex >= 0 ? 8 : 0;
+      score -= params.filter((p) => p.defaultExpr).length * 2;
+      return { fn, subst: typeParams.length > 0 ? subst : undefined, values, score };
+    } catch {
+      return null;
+    } finally {
+      this.typeParamStack.pop();
+    }
+  }
+
+  callOverloadedFunction(
+    group: FnValue,
+    call: Extract<Expr, { kind: 'call' }>,
+    scope: Scope,
+  ): Value[] {
+    const candidates = fnOverloadList(group);
+    const fnName = call.callee.kind === 'ident' || call.callee.kind === 'var'
+      ? call.callee.name
+      : undefined;
+    const labels = candidates.map((candidate) =>
+      this.fnSignatureLabel(fnName, this.staticMetaFromRuntimeFn(candidate)),
+    );
+    if (call.typeArgs && candidates.every((candidate) => !(candidate.typeParams && candidate.typeParams.length > 0))) {
+      this.fail('该函数不是泛型函数，不能提供类型参数', call.callee);
+    }
+    let explicit: TypeNode[] | undefined;
+    if (call.typeArgs) {
+      explicit = call.typeArgs.map((arg) => this.resolveType(arg));
+      const counts = [...new Set(
+        candidates
+          .filter((candidate) => candidate.typeParams && candidate.typeParams.length > 0)
+          .map((candidate) => candidate.typeParams!.length),
+      )];
+      if (!counts.includes(explicit.length)) {
+        this.fail(
+          `泛型函数需要 ${counts[0] ?? 0} 个类型参数，得到 ${explicit.length} 个`,
+          call,
+        );
+      }
+    }
+    const evaluated = this.evalOverloadedArgs(call, scope);
+    const matches: { fn: FnValue; subst?: Map<string, TypeNode>; values: Value[]; score: number }[] = [];
+    for (const candidate of candidates) {
+      const matched = this.matchRuntimeOverloadCandidate(candidate, call, evaluated, explicit);
+      if (matched) matches.push(matched);
+    }
+    if (matches.length === 0) {
+      const argText = evaluated
+        .map((item) => this.displayType(this.valueType(item.value)))
+        .join(' ');
+      const fnText = fnName ? `函数 ${fnName}` : '函数值';
+      this.fail(
+        `${fnText} 没有匹配的重载：参数 (${argText})（候选：${labels.join('、')}）`,
+        call,
+      );
+    }
+    const maxScore = Math.max(...matches.map((item) => item.score));
+    const top = matches.filter((item) => item.score === maxScore);
+    if (top.length > 1) {
+      const tiedLabels = top.map((item) =>
+        this.fnSignatureLabel(fnName, this.staticMetaFromRuntimeFn(item.fn)),
+      );
+      const argText = evaluated
+        .map((item) => this.displayType(this.valueType(item.value)))
+        .join(' ');
+      this.fail(
+        `函数 ${fnName ?? '值'} 的重载调用有歧义：参数 (${argText}) 同时匹配 ${tiedLabels.join('、')}`,
+        call,
+      );
+    }
+    const chosen = top[0];
+    return this.callFunction(chosen.fn, chosen.values, call, chosen.subst);
+  }
+
   callUserFunctionWithHints(fn: Extract<Value, { kind: 'fn' }>, call: Extract<Expr, { kind: 'call' }>, scope: Scope): Value[] {
+    if (fn.overloads && fn.overloads.length > 0) {
+      return this.callOverloadedFunction(fn, call, scope);
+    }
     const params = fn.params;
     const typeParams = fn.typeParams ?? [];
     let explicitSubst: Map<string, TypeNode> | undefined;
