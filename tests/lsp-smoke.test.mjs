@@ -1116,3 +1116,36 @@ test('EXCL LSP: object property completion stays accurate across #include and re
     await client.close();
   }
 });
+
+
+test('EXCL LSP: macro colon does not turn following top-level words into types', async () => {
+  const client = await setup();
+  try {
+    const legend = client.initializeResult.capabilities.semanticTokensProvider?.legend;
+    assert.ok(legend, 'semantic tokens capability present');
+    const uri = pathToFileURL('/tmp/excl-macro-colon.excl').href;
+    const text = [
+      '#define : word',
+      ': water',
+      'x:word=word',
+      '',
+    ].join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const semantic = await client.request('textDocument/semanticTokens/full', { textDocument: { uri } });
+    const tokens = decodeSemanticTokens(semantic, legend.tokenTypes);
+    const lineKinds = (line) => tokens.filter((token) => token.line === line).map((token) => ({ char: token.character, len: token.length, type: token.type }));
+    const useLine = lineKinds(1);
+    const useWord = useLine.find((token) => token.char === 2 && token.len === 5);
+    assert.ok(useWord, JSON.stringify(useLine));
+    assert.notEqual(useWord.type, 'type', `word after top-level colon macro should not be type: ${JSON.stringify(useLine)}`);
+    assert.equal(useWord.type, 'dictionaryWord', JSON.stringify(useLine));
+    const declLine = lineKinds(2);
+    assert.ok(declLine.some((token) => token.char === 2 && token.len === 4 && token.type === 'type'), JSON.stringify(declLine));
+  } finally {
+    await client.close();
+  }
+});

@@ -3018,9 +3018,24 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
   // 1. 标记类型标注上下文：`name:Type`、`type<Type>("Name")`、函数参数等。
   const typeIndices = new Set<number>();
   const keywordTypeIndices = new Set<number>();
+  const macroDefLines = new Set<number>();
+  for (const token of tokens) {
+    if (token.type === 'ident' && token.value === '#define') macroDefLines.add(token.line);
+  }
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
     if (isPunctToken(tok, ':')) {
+      // EXCL 要求类型标注紧贴声明名（`name:Type`）。顶层的 `:` 可能是 XCL 文字或
+      // 自定义宏（例如 `#define : word` 后的 `: something`），不能把后续词当类型。
+      const prev = tokens[i - 1];
+      const tightDeclarationColon = Boolean(
+        prev &&
+          prev.type === 'ident' &&
+          prev.line === tok.line &&
+          tokensAdjacent(prev, tok) &&
+          !macroDefLines.has(tok.line),
+      );
+      if (!tightDeclarationColon) continue;
       const end = scanExclTypeExpr(tokens, i + 1);
       if (end > i + 1) {
         for (let k = i + 1; k < end; k += 1) {
