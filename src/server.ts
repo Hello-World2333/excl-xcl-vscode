@@ -1566,6 +1566,219 @@ function exclModifierSlotContext(
   return { callName: top.callee, allowed, from, to, prefix };
 }
 
+interface ObjectFieldInfo {
+  name: string;
+  type: string;
+}
+
+function splitTopLevelUnionMembers(text: string): string[] {
+  let depth = 0;
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '(' || ch === '<' || ch === '{' || ch === '[') depth += 1;
+    else if (ch === ')' || ch === '>' || ch === '}' || ch === ']') depth -= 1;
+    else if (ch === '|' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function resolveAliasTypeText(
+  typeText: string,
+  aliases: Map<string, string>,
+  seen = new Set<string>(),
+): string {
+  let text = stripOuterParens(typeText);
+  if (aliases.has(text) && !seen.has(text)) {
+    seen.add(text);
+    text = resolveAliasTypeText(aliases.get(text)!, aliases, seen);
+  }
+  return text;
+}
+
+function objectFieldsOfType(
+  typeText: string | undefined,
+  aliases: Map<string, string>,
+  seen = new Set<string>(),
+): ObjectFieldInfo[] {
+  if (!typeText) return [];
+  const text = resolveAliasTypeText(typeText, aliases);
+  if (!text) return [];
+  if (text.includes('|')) {
+    const members = splitTopLevelUnionMembers(text);
+    if (members.length > 1) {
+      const byName = new Map<string, string>();
+      for (const member of members) {
+        for (const field of objectFieldsOfType(member, aliases, new Set(seen))) {
+          if (!byName.has(field.name)) byName.set(field.name, field.type);
+        }
+      }
+      if (byName.size > 0) {
+        return [...byName.entries()].map(([name, type]) => ({ name, type }));
+      }
+    }
+  }
+  if (!text.startsWith('{') || !text.endsWith('}')) return [];
+  let tokens: Token[];
+  try {
+    tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  } catch {
+    return [];
+  }
+  const fields: ObjectFieldInfo[] = [];
+  let i = 1;
+  while (i < tokens.length - 1) {
+    const keyToken = tokens[i];
+    if (keyToken.type !== 'ident' && keyToken.type !== 'string') {
+      i += 1;
+      continue;
+    }
+    const colon = tokens[i + 1];
+    if (!colon || colon.type !== 'punct' || colon.value !== ':') {
+      i += 1;
+      continue;
+    }
+    const typeEnd = scanExclTypeExpr(tokens, i + 2);
+    if (typeEnd < 0) break;
+    fields.push({
+      name: keyToken.value,
+      type: normalizeTypeDisplay(sliceTokenRange(text, tokens, i + 2, typeEnd)),
+    });
+    i = typeEnd;
+  }
+  return fields;
+}
+
+function symbolTypeAliases(symbols: { symbol: ExclSymbol }[]): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (const { symbol } of symbols) {
+    if (symbol.kind !== 'type') continue;
+    const match = /^type<(.+)>$/.exec(symbol.detail.trim());
+    if (match) aliases.set(symbol.name, match[1].trim());
+  }
+  return aliases;
+}
+
+/** `$` / `$pre` 位置补全当前作用域变量，label 与插入文本都带 `$`。 */
+function exclDollarCompletion(
+  doc: TextDocument,
+  text: string,
+  offset: number,
+  symbols: { symbol: ExclSymbol; fromInclude?: string }[],
+): CompletionList | null {
+  const before = text.slice(0, offset);
+  const match = /\$([@?A-Za-z0-9_]*)$/.exec(before);
+  if (!match) return null;
+  const dollarStart = offset - match[0].length;
+  let end = offset;
+  while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end += 1;
+  const prefix = text.slice(dollarStart, offset);
+  const range = Range.create(doc.positionAt(dollarStart), doc.positionAt(end));
+  const items: CompletionItem[] = [];
+  const seen = new Set<string>();
+  for (const { symbol, fromInclude } of symbols) {
+    if (symbol.kind !== 'variable' && symbol.kind !== 'parameter') continue;
+    const label = `$${symbol.name}`;
+    if (!label.startsWith(prefix) || seen.has(symbol.name)) continue;
+    seen.add(symbol.name);
+    items.push({
+      label,
+      kind: CompletionItemKind.Variable,
+      detail: symbol.detail || (symbol.kind === 'parameter' ? '参数' : '变量'),
+      documentation: {
+        kind: MarkupKind.Markdown,
+        value: fromInclude
+          ? `来自 #include ${fromInclude} 的变量：\`${label}\`${symbol.type ? `\n\n类型：\`${symbol.type}\`` : ''}`
+          : `当前文件变量：\`${label}\`${symbol.type ? `\n\n类型：\`${symbol.type}\`` : ''}`,
+      },
+      insertText: label,
+      filterText: label,
+      textEdit: { range, newText: label },
+      sortText: `${symbol.kind === 'parameter' ? '1' : '0'}_${symbol.name}`,
+    });
+  }
+  for (const special of [
+    { label: '$@', detail: '全部实参', sort: '2' },
+    { label: '$?', detail: '可变参数数组', sort: '2' },
+  ]) {
+    if (!special.label.startsWith(prefix) || seen.has(special.label)) continue;
+    seen.add(special.label);
+    items.push({
+      label: special.label,
+      kind: CompletionItemKind.Variable,
+      detail: special.detail,
+      insertText: special.label,
+      filterText: special.label,
+      textEdit: { range, newText: special.label },
+      sortText: `${special.sort}_${special.label}`,
+    });
+  }
+  return { isIncomplete: false, items };
+}
+
+/** `$obj.` / `$obj.pre` / `$obj.a.b.` 位置补全已推断对象的字段。 */
+function exclObjectPropertyCompletion(
+  doc: TextDocument,
+  text: string,
+  offset: number,
+  symbols: { symbol: ExclSymbol; fromInclude?: string }[],
+): CompletionList | null {
+  const before = text.slice(0, offset);
+  const match = /\$([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*)*)\.([A-Za-z0-9_]*)$/.exec(before);
+  if (!match) return null;
+  const varName = match[1];
+  const chainText = match[2];
+  const prefix = match[3];
+  const prefixStart = offset - prefix.length;
+  let end = offset;
+  while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end += 1;
+  const range = Range.create(doc.positionAt(prefixStart), doc.positionAt(end));
+
+  let baseSymbol: ExclSymbol | undefined;
+  for (const { symbol, fromInclude } of symbols) {
+    if (symbol.kind !== 'variable' && symbol.kind !== 'parameter') continue;
+    if (symbol.name !== varName) continue;
+    if (fromInclude || symbol.offset <= offset) baseSymbol = symbol;
+  }
+  if (!baseSymbol?.type) return { isIncomplete: false, items: [] };
+  const aliases = symbolTypeAliases(symbols);
+  let fields = objectFieldsOfType(baseSymbol.type, aliases);
+  const chain = chainText.split('.').filter(Boolean);
+  for (const segment of chain) {
+    const field = fields.find((candidate) => candidate.name === segment);
+    if (!field) {
+      fields = [];
+      break;
+    }
+    fields = objectFieldsOfType(field.type, aliases);
+  }
+  const seen = new Set<string>();
+  const items: CompletionItem[] = [];
+  for (const field of fields) {
+    if (!field.name.startsWith(prefix) || seen.has(field.name)) continue;
+    seen.add(field.name);
+    items.push({
+      label: field.name,
+      kind: CompletionItemKind.Property,
+      detail: field.type,
+      documentation: {
+        kind: MarkupKind.Markdown,
+        value: `对象属性 \`${field.name}\`\n\n类型：\`${field.type}\``,
+      },
+      insertText: field.name,
+      filterText: field.name,
+      textEdit: { range, newText: field.name },
+      sortText: `0_${field.name}`,
+    });
+  }
+  return { isIncomplete: false, items };
+}
+
 function completeExcl(doc: TextDocument, position: Position): CompletionList {
   const text = doc.getText();
   const offset = doc.offsetAt(position);
@@ -1622,6 +1835,10 @@ function completeExcl(doc: TextDocument, position: Position): CompletionList {
       }
     }
   }
+  const dollarCompletion = exclDollarCompletion(doc, text, offset, symbolEntries);
+  if (dollarCompletion) return dollarCompletion;
+  const propertyCompletion = exclObjectPropertyCompletion(doc, text, offset, symbolEntries);
+  if (propertyCompletion) return propertyCompletion;
   const modifierSlot = exclModifierSlotContext(text, offset, symbolEntries);
   if (modifierSlot) {
     const range = Range.create(doc.positionAt(modifierSlot.from), doc.positionAt(modifierSlot.to));

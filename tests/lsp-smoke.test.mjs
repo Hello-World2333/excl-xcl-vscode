@@ -534,9 +534,9 @@ test('EXCL LSP: variable completion distinguishes identifier case', async () => 
       position: { line: 3, character: 4 },
     });
     const upperLabels = upperCompletion.items.map((item) => item.label);
-    assert.ok(upperLabels.includes('WIDTH'), JSON.stringify(upperLabels));
-    assert.ok(!upperLabels.includes('width'), JSON.stringify(upperLabels));
-    assert.equal(upperCompletion.isIncomplete, true);
+    assert.ok(upperLabels.includes('$WIDTH'), JSON.stringify(upperLabels));
+    assert.ok(!upperLabels.includes('$width'), JSON.stringify(upperLabels));
+    assert.equal(upperCompletion.isIncomplete, false);
   } finally {
     await client.close();
   }
@@ -886,6 +886,78 @@ test('EXCL LSP: custom modifier enum parameter completion', async () => {
       position: { line: 2, character: 'f('.length },
     });
     assert.deepEqual(empty.items.map((item) => item.label).sort(), ['eq', 'first']);
+  } finally {
+    await client.close();
+  }
+});
+
+test('EXCL LSP: dollar completion suggests variable names with dollar labels', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-smoke-dollar.excl').href;
+    const text = [
+      'total:number=1',
+      'label="x"',
+      'show=fn(count:number {',
+      '  print(',
+      '})',
+      '',
+    ].join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const line4Char = '  print('.length + 1; // after typing '$' at line 4 (0-based)
+    const textWithDollar = text.replace('  print(', '  print($');
+    client.notify('textDocument/didChange', {
+      textDocument: { uri, version: 2 },
+      contentChanges: [{ text: textWithDollar }],
+    });
+    const completion = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 3, character: line4Char },
+    });
+    const labels = completion.items.map((item) => item.label);
+    assert.ok(labels.includes('$total'));
+    assert.ok(labels.includes('$label'));
+    assert.ok(!labels.some((label) => label === 'add' || label === 'number'));
+    assert.ok(completion.items.every((item) => item.textEdit));
+  } finally {
+    await client.close();
+  }
+});
+
+test('EXCL LSP: object property completion after dot including aliases and nested objects', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-smoke-props.excl').href;
+    const text = [
+      'type<{kind:string stats:{hp:number mp:number}}>("Hero")',
+      'hero:Hero={kind="knight" stats={hp=10 mp=5}}',
+      'print($hero.',
+      '',
+    ].join('\n');
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const props = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 2, character: 'print($hero.'.length },
+    });
+    assert.deepEqual(props.items.map((item) => item.label).sort(), ['kind', 'stats']);
+    const nestedText = text.replace('print($hero.', 'print($hero.stats.');
+    client.notify('textDocument/didChange', {
+      textDocument: { uri, version: 2 },
+      contentChanges: [{ text: nestedText }],
+    });
+    const nested = await client.request('textDocument/completion', {
+      textDocument: { uri },
+      position: { line: 2, character: 'print($hero.stats.'.length },
+    });
+    assert.deepEqual(nested.items.map((item) => item.label).sort(), ['hp', 'mp']);
   } finally {
     await client.close();
   }
