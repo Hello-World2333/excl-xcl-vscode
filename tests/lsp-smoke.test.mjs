@@ -1243,3 +1243,26 @@ test('EXCL LSP: Chinese object keys complete via dot/bracket and across files', 
     await client.close();
   }
 });
+
+test('EXCL LSP: multi-token macros highlight the whole key as macro', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-macro-token-seq.excl').href;
+    const text = '#define 123abc word\nprint(123abc)\n';
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    await wait;
+    const legend = client.initializeResult.capabilities.semanticTokensProvider?.legend;
+    assert.ok(legend, 'semantic tokens capability present');
+    const semantic = await client.request('textDocument/semanticTokens/full', { textDocument: { uri } });
+    const tokens = decodeSemanticTokens(semantic, legend.tokenTypes);
+    assert.deepEqual(
+      tokens.map((token) => `${token.line}:${token.character}:${token.length}:${token.type}`),
+      ['1:0:5:builtinFunction', '1:6:6:macro'],
+    );
+  } finally {
+    await client.close();
+  }
+});

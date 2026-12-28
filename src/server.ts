@@ -2950,6 +2950,33 @@ function isPunctValue(token: Token | undefined, values: readonly string[]): bool
   return Boolean(token && token.type === 'punct' && values.includes(token.value));
 }
 
+function exclTokenSig(token: Token): string {
+  return `${token.type}:${token.raw ?? token.value}`;
+}
+
+function matchExclMacroSequence(tokens: Token[], start: number, keyTokens: Token[]): boolean {
+  if (keyTokens.length < 2 || start + keyTokens.length > tokens.length) return false;
+  for (let k = 0; k < keyTokens.length; k += 1) {
+    const current = tokens[start + k];
+    if (!current || exclTokenSig(current) !== exclTokenSig(keyTokens[k])) return false;
+    if (k > 0 && !tokensAdjacent(tokens[start + k - 1], current)) return false;
+  }
+  return true;
+}
+
+function findExclMultiTokenMacro(
+  tokens: Token[],
+  start: number,
+  defs: readonly { key: string; keyTokens: Token[] }[],
+): { key: string; keyTokens: Token[] } | undefined {
+  let matched: { key: string; keyTokens: Token[] } | undefined;
+  for (const def of defs) {
+    if (!matchExclMacroSequence(tokens, start, def.keyTokens)) continue;
+    if (!matched || def.keyTokens.length > matched.keyTokens.length) matched = def;
+  }
+  return matched;
+}
+
 function scanExclTypeAtom(tokens: Token[], start: number): number {
   let i = start;
   const tok = tokens[i];
@@ -3065,8 +3092,10 @@ function isFnLiteralStart(tokens: Token[], index: number): boolean {
 }
 
 function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): ClassifiedToken[] {
-  const tokens = lex(text).tokens.filter((token) => token.type !== 'eof');
+  const lexed = lex(text);
+  const tokens = lexed.tokens.filter((token) => token.type !== 'eof');
   if (tokens.length === 0) return [];
+  const macroDefs = [...lexed.macros.values()];
   const lineStarts = lineStartsOf(text);
   const tokenOffset = (token: Token): number => (lineStarts[token.line - 1] ?? 0) + (token.col - 1);
   const lineStart = (line: number): number => lineStarts[line - 1] ?? 0;
@@ -3208,6 +3237,24 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
     }
     if (isPunctToken(tok, '}')) {
       braceKinds.pop();
+      continue;
+    }
+    // 宏名可以是紧贴的多记号序列（如 `#define 123abc word` 的 123+abc）；
+    // 命中时把整段按一个 macro 语义 token 输出，避免首段数字被当成数字高亮。
+    const multiMacro = findExclMultiTokenMacro(tokens, i, macroDefs);
+    if (multiMacro) {
+      const macroLength = multiMacro.keyTokens.reduce((sum, part) => sum + tokenText(part).length, 0);
+      const start = tokenOffset(tok);
+      result.push({
+        line: tok.line - 1,
+        character: tok.col - 1,
+        length: macroLength,
+        kind: 'macro',
+        start,
+        end: start + macroLength,
+        word: multiMacro.key,
+      });
+      i += multiMacro.keyTokens.length - 1;
       continue;
     }
     if (tok.type !== 'ident') continue;
