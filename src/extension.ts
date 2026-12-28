@@ -436,7 +436,7 @@ async function updatePreview(): Promise<void> {
   const notesEnabled = config.get<boolean>('preview.showNotes', false);
   let xcl = '';
   let renderError = '';
-  let diagnostics: { severity: string; line: number; col: number; message: string; file?: string }[] = [];
+  let diagnostics: { severity: string; phase?: string; line: number; col: number; message: string; file?: string }[] = [];
   let prints: string[] = [];
   let warnings: string[] = [];
 
@@ -456,6 +456,7 @@ async function updatePreview(): Promise<void> {
         }
         return {
           severity: item.severity,
+          phase: item.phase,
           line: item.line,
           col: item.col,
           message: item.message,
@@ -463,9 +464,13 @@ async function updatePreview(): Promise<void> {
         };
       });
       prints = result.prints;
-      const hasError = result.diagnostics.some((item) => item.severity === 'error');
+      const errorDiagnostics = result.diagnostics.filter((item) => item.severity === 'error');
+      const hasStaticError = errorDiagnostics.some((item) => item.phase !== 'runtime');
+      const hasRuntimeError = errorDiagnostics.some((item) => item.phase === 'runtime');
+      const hasError = errorDiagnostics.length > 0;
       xcl = hasError ? '' : result.xcl;
-      if (hasError) renderError = '编译失败：请先修复下方错误，预览已暂停。';
+      if (hasStaticError) renderError = '编译失败：请先修复下方错误，预览已暂停。';
+      else if (hasRuntimeError) renderError = '运行失败：当前输入触发了运行错误，预览已暂停。';
       if (!hasError && xcl.trim()) {
         const issue = checkXclRenderable(xcl, getDictionary());
         if (issue) {
@@ -479,6 +484,7 @@ async function updatePreview(): Promise<void> {
           renderError = `XCL 渲染错误：${issue.message}（源码位置 ${fileLabel}${loc.line}:${loc.col}）`;
           diagnostics.push({
             severity: 'error',
+            phase: 'render',
             line: loc.line,
             col: loc.col,
             message: `XCL 渲染错误：${issue.message}`,

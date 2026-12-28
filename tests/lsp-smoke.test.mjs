@@ -450,10 +450,10 @@ test('EXCL LSP: #include semantic highlighting and cross-file diagnostics', asyn
     assert.equal(includeTok.type, 'keyword');
     assert.ok(!decoded.some((t) => t.line === 0 && t.character === 1 && t.type !== 'keyword'));
 
-    // 模块函数内部运行时错误归属到 lib.excl，而不是冒泡成 main.excl 的行号。
+    // 模块函数内部静态错误归属到 lib.excl，而不是冒泡成 main.excl 的行号。
     const libErrPath = path.join(dir, 'badlib.excl');
     const mainErrPath = path.join(dir, 'mainerr.excl');
-    const libErrText = 'f=fn(x:number {\n  error("boom")\n})\nreturn({ f=$f })\n';
+    const libErrText = 'f=fn(x:number {\n  y:string=1\n})\nreturn({ f=$f })\n';
     fs.writeFileSync(libErrPath, libErrText, 'utf8');
     fs.writeFileSync(mainErrPath, 'lib=require("badlib.excl")\n$lib.f(1)\n', 'utf8');
     const mainUri = pathToFileURL(mainErrPath).href;
@@ -466,10 +466,10 @@ test('EXCL LSP: #include semantic highlighting and cross-file diagnostics', asyn
     const mainDiags = await waitMain;
     const libDiags = await waitLib;
     assert.deepEqual(mainDiags, []);
-    assert.ok(libDiags.some((d) => d.message === 'boom'), JSON.stringify(libDiags));
-    const boom = libDiags.find((d) => d.message === 'boom');
-    assert.equal(boom.range.start.line, 1);
-    assert.equal(boom.range.start.character, 2);
+    const typeError = libDiags.find((d) => d.message.includes('不能将类型 number 赋值给 string'));
+    assert.ok(typeError, JSON.stringify(libDiags));
+    assert.equal(typeError.range.start.line, 1);
+    assert.equal(typeError.range.start.character, 11);
   } finally {
     await client.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -821,5 +821,21 @@ test('EXCL LSP: unsaved included file edits revalidate dependent documents', asy
   } finally {
     await client.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('EXCL LSP: input-dependent error() branch is runtime, not an editor static error', async () => {
+  const client = await setup();
+  try {
+    const uri = pathToFileURL('/tmp/excl-runtime-only-error.excl').href;
+    const text = 'name:=input()\nif(eq($name null) fn({\n    error("请输入名称")\n}))\nprint("Hello" $name)\n';
+    const wait = client.waitDiagnostics(uri);
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri, languageId: 'excl', version: 1, text },
+    });
+    const diagnostics = await wait;
+    assert.deepEqual(diagnostics, []);
+  } finally {
+    await client.close();
   }
 });

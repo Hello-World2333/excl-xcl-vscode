@@ -140,7 +140,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.excl",
-          "match": "(?<![\\w$])(?:add|sub|mul|div|mod|abs|floor|ceil|round|lt|gt|le|ge|eq|ne|not|and|or|xor|nand|nor|xnor|toBool|toWord|join|pack|slice|indexOf|contains|push|range|has|get|set|del|keys|getKeys|values|merge|split|replace|upper|lower|trim|toString|unpack|getLength|typeof|cast|isAssignable|require|print|error|return|if|while|try|line|exp|lr|ud|oi|ou|od|ol|or|our|oul|odr|odl|over|shrink|flr|fud|fb|vd|d|t|q)(?=\\()"
+          "match": "(?<![\\w$])(?:add|sub|mul|div|mod|abs|floor|ceil|round|lt|gt|le|ge|eq|ne|not|and|or|xor|nand|nor|xnor|toBool|toWord|join|pack|slice|indexOf|contains|push|range|has|get|set|del|keys|getKeys|values|merge|split|replace|upper|lower|trim|toString|unpack|getLength|typeof|cast|isAssignable|require|print|error|input|hasInput|return|if|while|try|line|exp|lr|ud|oi|ou|od|ol|or|our|oul|odr|odl|over|shrink|flr|fud|fb|vd|d|t|q)(?=\\()"
         }
       ]
     },
@@ -148,7 +148,7 @@
       "patterns": [
         {
           "name": "keyword.control.excl",
-          "match": "(?<![\\w$])(?:true|false|newline|return)(?![\\w])"
+          "match": "(?<![\\w$])(?:true|false|null|newline|return)(?![\\w])"
         },
         {
           "name": "keyword.control.excl",

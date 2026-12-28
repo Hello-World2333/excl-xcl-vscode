@@ -563,6 +563,7 @@ function renderSearch(prefill: string): void {
 
 interface PreviewDiagnostic {
   severity?: string;
+  phase?: string;
   line?: number;
   col?: number;
   file?: string;
@@ -732,8 +733,16 @@ function renderPreview(): void {
           const line = item.line ?? 1;
           const col = item.col ?? 1;
           const localLabel = item.file ? `${escapeHtml(item.file)}:${line}:${col}` : `${line}:${col}`;
+          const badgeLabel =
+            severity === 'warning'
+              ? '警告'
+              : item.phase === 'runtime'
+                ? '运行时'
+                : item.phase === 'render'
+                  ? '渲染'
+                  : '静态错误';
           return `<li class="diag-item ${severity}">
-            <span class="badge ${severity === 'error' ? 'error-badge' : 'warn-badge'}">${severity === 'error' ? '错误' : '警告'}</span>
+            <span class="badge ${severity === 'error' ? 'error-badge' : 'warn-badge'}">${badgeLabel}</span>
             <span class="diag-loc">${localLabel}</span>
             <span class="diag-message">${escapeHtml(item.message ?? '')}</span>
           </li>`;

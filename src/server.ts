@@ -191,7 +191,7 @@ const EXCL_TYPES: Record<string, string> = {
   number: '数值类型。',
   string: '字符串类型（双引号字符串）。',
   bool: '布尔类型（true / false）。',
-  null: '空值类型（表达式中的 -）。',
+  null: '空值类型与字面量 null。',
   void: '无返回值。',
   any: '任意类型，与任意类型互相可赋值。',
   function: '函数类型。',
@@ -205,6 +205,7 @@ const EXCL_KEYWORD_INFO: Record<string, string> = {
   type: '类型别名声明：`type<Array<word[3]>>("MyType")`。',
   true: '布尔字面量 true。',
   false: '布尔字面量 false。',
+  null: '空值字面量 null。',
   if: '条件 thunk：`if(cond thenFn [elseFn])`。',
   while: '循环 thunk：`while(condFn bodyFn)`，受 maxLoopIterations 保护。',
   try: '错误捕获：`try(bodyFn handlerFn)`，handler 接收 err:string。',
@@ -586,6 +587,7 @@ function inferExclExprType(
     if (t.type === 'string') return 'string';
     if (t.type === 'ident') {
       if (t.value === 'true' || t.value === 'false') return 'bool';
+      if (t.value === 'null') return 'null';
       if (t.value === 'newline') return 'word';
       const symbol = known.get(t.value);
       if (symbol) {
@@ -594,7 +596,6 @@ function inferExclExprType(
       }
       return 'word';
     }
-    if (t.type === 'punct' && t.value === '-') return 'null';
   }
 
   // 数组字面量
@@ -1030,7 +1031,12 @@ function validateExcl(doc: TextDocument, text: string): { main: Diagnostic[]; ex
   }
   let result;
   try {
-    result = compileExcl(text, { sourcePath, disableWarnings: settings.disableWarnings, readFile: readFileOverlay });
+    result = compileExcl(text, {
+      sourcePath,
+      disableWarnings: settings.disableWarnings,
+      readFile: readFileOverlay,
+      reportRuntimeErrors: false,
+    });
   } catch (error) {
     return {
       main: [
@@ -1047,7 +1053,10 @@ function validateExcl(doc: TextDocument, text: string): { main: Diagnostic[]; ex
   const main: Diagnostic[] = [];
   const extra = new Map<string, Diagnostic[]>();
   const mainPath = sourcePath ? path.resolve(sourcePath) : undefined;
+  let hasCompileErrors = false;
   for (const item of result.diagnostics) {
+    if (item.phase === 'runtime') continue;
+    if (item.severity === 'error') hasCompileErrors = true;
     let targetDoc = doc;
     let targetUri = doc.uri;
     if (item.file) {
@@ -1083,7 +1092,6 @@ function validateExcl(doc: TextDocument, text: string): { main: Diagnostic[]; ex
       extra.set(targetUri, list);
     }
   }
-  const hasCompileErrors = result.diagnostics.some((item) => item.severity === 'error');
   if (!hasCompileErrors && result.xcl.trim()) {
     const issue = checkXclRenderable(result.xcl, dictionary());
     if (issue) {
@@ -1504,7 +1512,7 @@ function completeExcl(doc: TextDocument, position: Position): CompletionList {
       },
     ];
     items.push(...snippets);
-    for (const name of ['return', 'true', 'false', 'newline']) {
+    for (const name of ['return', 'true', 'false', 'null', 'newline']) {
       items.push({
         label: name,
         kind: CompletionItemKind.Keyword,
@@ -2427,7 +2435,7 @@ function classifyExclTokens(doc: TextDocument, text: string, dict: Dictionary): 
     if (typeIndices.has(i)) kind = 'type';
     else if (keywordTypeIndices.has(i)) kind = 'keyword';
     else if (tok.value === '#include') kind = 'keyword';
-    else if (tok.value === 'true' || tok.value === 'false' || tok.value === 'newline' || tok.value === 'return') {
+    else if (tok.value === 'true' || tok.value === 'false' || tok.value === 'null' || tok.value === 'newline' || tok.value === 'return') {
       kind = 'keyword';
     } else if (tok.value === 'fn' && isFnLiteralStart(tokens, i)) {
       kind = 'keyword';

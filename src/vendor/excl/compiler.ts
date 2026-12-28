@@ -7,12 +7,16 @@ import { expandIncludesDetailed, type IncludeDiagnostic, type IncludeLineOrigin 
  * 公共类型
  * ================================================================== */
 
+export type DiagnosticPhase = 'static' | 'runtime';
+
 export interface Diagnostic {
   line: number;
   col: number;
   /** 诊断高亮长度（字符数），至少为 1。 */
   length?: number;
   severity: 'error' | 'warning';
+  /** static = 源码/静态检查问题；runtime = 本次求值（例如 error() 或输入触发的分支）产生的问题。 */
+  phase: DiagnosticPhase;
   message: string;
   /** 诊断实际所属的源文件（跨 require 模块或函数定义文件时与入口文件不同）。 */
   file?: string;
@@ -31,6 +35,8 @@ export interface CompileOptions {
   readFile?: (filePath: string) => string | undefined;
   /** 提供给 EXCL input() 的输入流文本，按行消费；未提供视为空输入。 */
   input?: string;
+  /** 是否报告 runtime 阶段诊断；CLI/预览默认 true，IDE 静态检查可设为 false。 */
+  reportRuntimeErrors?: boolean;
 }
 
 export interface OutputItem {
@@ -78,13 +84,22 @@ export class CompileError extends Error {
   col?: number;
   length?: number;
   file?: string;
-  constructor(message: string, line?: number, col?: number, length?: number, file?: string) {
+  phase: DiagnosticPhase;
+  constructor(
+    message: string,
+    line?: number,
+    col?: number,
+    length?: number,
+    file?: string,
+    phase: DiagnosticPhase = 'static',
+  ) {
     super(message);
     this.name = 'CompileError';
     this.line = line;
     this.col = col;
     this.length = length;
     this.file = file;
+    this.phase = phase;
   }
 }
 
@@ -332,7 +347,7 @@ class Parser {
     const line = err.line ?? fallbackTok.line;
     const col = err.col ?? fallbackTok.col;
     const length = Math.max(1, err.length ?? this.tokenLength(fallbackTok));
-    const diag: Diagnostic = { line, col, length, severity: 'error', message: err.message };
+    const diag: Diagnostic = { line, col, length, severity: 'error', phase: err.phase, message: err.message };
     const file = err.file ?? this.file;
     if (file) diag.file = file;
     this.diagnostics.push(diag);
@@ -410,8 +425,7 @@ class Parser {
   }
 
   /**
-   * 表达式/数组字面量主位置也支持宏展开；数组字面量内部允许宏覆盖 `-`，
-   * 数组之外仍把 `-` 保留为 null 字面量（避免破坏 `x=-` 与 `#define - line()` 的共存）。
+   * 表达式/数组字面量主位置也支持宏展开；`null` 是内建关键字字面量，不参与宏展开。
    */
   tryExpandExpressionMacro(): boolean {
     const matched = this.findMacroAtCurrent();
@@ -421,10 +435,7 @@ class Parser {
       if (tok.type === 'punct' && (tok.value === '$' || tok.value === '(' || tok.value === '[' || tok.value === '{')) {
         return false;
       }
-      if (tok.type === 'punct' && tok.value === '-' && this.arrayDepth === 0) {
-        return false;
-      }
-      if (tok.type === 'ident' && (tok.value === 'true' || tok.value === 'false')) {
+      if (tok.type === 'ident' && (tok.value === 'true' || tok.value === 'false' || tok.value === 'null')) {
         return false;
       }
       if (
@@ -482,6 +493,9 @@ class Parser {
         const expr = this.parseExpr();
         return { kind: 'expr', expr, line: tok.line, col: tok.col };
       }
+      if (tok.value === 'null') {
+        return this.parseTopExprStmt(true);
+      }
       // 顶层裸词：XCL 文字或模板字面量
       this.next();
       return { kind: 'word', name: tok.value, line: tok.line, col: tok.col, length: this.tokenLength(tok) };
@@ -501,18 +515,6 @@ class Parser {
       const body = this.parseBlockStmts();
       const close = this.expectClose(open, '}');
       return { kind: 'block', body, ...this.nodeSpan(tok, close) };
-    }
-
-    if (tok.type === 'punct' && tok.value === '-') {
-      this.next();
-      return {
-        kind: 'topExpr',
-        expr: { kind: 'null', line: tok.line, col: tok.col, length: 1 },
-        explicit: true,
-        line: tok.line,
-        col: tok.col,
-        length: 1,
-      };
     }
 
     // 顶层其它表达式（字符串/数字/数组/括号/裸 lambda 调用等）
@@ -540,6 +542,9 @@ class Parser {
   assertBindingName(tok: Token, what = '变量名'): void {
     if (tok.value === 'true' || tok.value === 'false') {
       throw this.error(`true/false 是布尔关键字，不能用作${what}`, tok);
+    }
+    if (tok.value === 'null') {
+      throw this.error(`null 是空值关键字，不能用作${what}`, tok);
     }
   }
 
@@ -975,6 +980,10 @@ class Parser {
           length: this.tokenLength(tok),
         };
       }
+      if (tok.value === 'null') {
+        this.next();
+        return { kind: 'null', line: tok.line, col: tok.col, length: this.tokenLength(tok) };
+      }
       if (
         tok.value === 'fn' &&
         (this.isPunct('(', 1) || this.isPunct('<', 1)) &&
@@ -1002,6 +1011,9 @@ class Parser {
         if (nameTok.type === 'ident') {
           if (nameTok.value === 'true' || nameTok.value === 'false') {
             throw this.error(`true/false 是布尔关键字，不能作为变量名`, nameTok);
+          }
+          if (nameTok.value === 'null') {
+            throw this.error(`null 是空值关键字，不能作为变量名`, nameTok);
           }
           this.next();
           return {
@@ -1092,10 +1104,6 @@ class Parser {
         this.expectClose(openGroup, ')');
         return inner;
       }
-      if (tok.value === '-') {
-        this.next();
-        return { kind: 'null', line: tok.line, col: tok.col, length: 1 };
-      }
       if (tok.value === '|') {
         this.next();
         return { kind: 'word', name: '|', line: tok.line, col: tok.col, length: 1 };
@@ -1164,7 +1172,7 @@ class Parser {
       if (tok.type !== 'ident') {
         throw this.error('类型参数必须是标识符', tok);
       }
-      if (PRIMITIVES.has(tok.value) || tok.value === 'Array' || tok.value === 'true' || tok.value === 'false') {
+      if (PRIMITIVES.has(tok.value) || tok.value === 'Array' || tok.value === 'true' || tok.value === 'false' || tok.value === 'null') {
         throw this.error(`类型参数名不能使用保留字：${tok.value}`, tok);
       }
       if (seen.has(tok.value)) {
@@ -1556,6 +1564,7 @@ export class Compiler {
   /** #include 展开后的行号 → 原始文件/行号映射。 */
   private includeLineOrigins: IncludeLineOrigin[] = [];
   private includeDiagnosticCount = 0;
+  private reportRuntimeErrors = true;
   private lastOutputLineSources: OutputLineSource[] = [];
   private lastOutputWordSources: OutputWordSource[] = [];
 
@@ -1573,6 +1582,7 @@ export class Compiler {
     this.moduleCache = moduleState?.cache ?? new Map();
     this.loadingModules = moduleState?.loading ?? new Set();
     this.disableWarnings = options.disableWarnings === true;
+    this.reportRuntimeErrors = options.reportRuntimeErrors !== false;
     this.readFile = options.readFile;
     this.inputState = moduleState?.inputState ?? createInputState(options.input);
   }
@@ -1589,6 +1599,7 @@ export class Compiler {
         col: d.col,
         length: d.length ?? 1,
         severity: 'error',
+        phase: 'static',
         message: d.message,
       };
       if (d.file) diag.file = d.file;
@@ -1603,6 +1614,7 @@ export class Compiler {
         col: d.col,
         length: d.length ?? 1,
         severity: 'error',
+        phase: 'static',
         message: d.message,
       };
       if (this.currentFile) diag.file = this.currentFile;
@@ -1633,6 +1645,7 @@ export class Compiler {
           break;
         }
         const err = this.toCompileError(e, stmt.line, stmt.col, stmt.length ?? 1);
+        if (err.phase === 'runtime' && !this.reportRuntimeErrors) continue;
         this.addDiagnostic(
           err.message,
           err.line ?? stmt.line,
@@ -1640,6 +1653,7 @@ export class Compiler {
           'error',
           err.length ?? stmt.length ?? 1,
           err.file ?? undefined,
+          err.phase,
         );
       }
       const currentGroup = this.outputGroups[this.outputGroups.length - 1];
@@ -1729,15 +1743,16 @@ export class Compiler {
     severity: 'error' | 'warning' = 'error',
     length = 1,
     file?: string,
+    phase: DiagnosticPhase = 'static',
   ): void {
-    const diag: Diagnostic = { line, col, length: Math.max(1, length), severity, message };
+    const diag: Diagnostic = { line, col, length: Math.max(1, length), severity, phase, message };
     if (file) diag.file = file;
     this.diagnostics.push(diag);
   }
 
   addWarning(message: string, line: number, col: number, length = 1, file?: string): void {
     if (this.disableWarnings) return;
-    this.addDiagnostic(message, line, col, 'warning', length, file ?? this.currentFile ?? undefined);
+    this.addDiagnostic(message, line, col, 'warning', length, file ?? this.currentFile ?? undefined, 'static');
   }
 
   toCompileError(e: unknown, line: number, col: number, length = 1): CompileError {
@@ -1748,7 +1763,14 @@ export class Compiler {
       if (e.file === undefined) e.file = this.currentFile ?? undefined;
       return e;
     }
-    return new CompileError(e instanceof Error ? e.message : String(e), line, col, length, this.currentFile ?? undefined);
+    return new CompileError(
+      e instanceof Error ? e.message : String(e),
+      line,
+      col,
+      length,
+      this.currentFile ?? undefined,
+      'runtime',
+    );
   }
 
   /** 递归检查报错节点内是否包含「裸写同名变量（疑似漏写 $）」的标识符。 */
@@ -1782,6 +1804,19 @@ export class Compiler {
       node?.col,
       Math.max(1, node?.length ?? 1),
       this.currentFile ?? undefined,
+      'static',
+    );
+  }
+
+  failRuntime(message: string, node?: SourceLoc): never {
+    const fullMessage = this.missingDollarHint(message, node);
+    throw new CompileError(
+      fullMessage,
+      node?.line,
+      node?.col,
+      Math.max(1, node?.length ?? 1),
+      this.currentFile ?? undefined,
+      'runtime',
     );
   }
 
@@ -4255,7 +4290,7 @@ export class Compiler {
     this.callDepth++;
     if (this.callDepth > this.options.maxCallDepth) {
       this.callDepth--;
-      this.fail(`递归调用深度超过上限 ${this.options.maxCallDepth}，可能存在无限递归`, callSite);
+      this.failRuntime(`递归调用深度超过上限 ${this.options.maxCallDepth}，可能存在无限递归`, callSite);
     }
     const prevFile = this.currentFile;
     if (fn.sourcePath !== undefined) this.currentFile = fn.sourcePath;
@@ -4468,7 +4503,14 @@ export class Compiler {
     if (name === 'error') {
       argcError(1, 1);
       const v = ev(0);
-      throw new CompileError(this.formatValue(v), line, col, call.length, this.currentFile ?? undefined);
+      throw new CompileError(
+        this.formatValue(v),
+        line,
+        col,
+        call.length,
+        this.currentFile ?? undefined,
+        'runtime',
+      );
     }
 
     if (name === 'print') {
@@ -4496,7 +4538,7 @@ export class Compiler {
       const a = needNum(ev(0), '第 1 个参数', args[0]);
       const b = needNum(ev(1), '第 2 个参数', args[1]);
       if ((name === 'div' || name === 'mod') && b === 0) {
-        this.fail(`${name} 的除数不能为 0`, call);
+        this.failRuntime(`${name} 的除数不能为 0`, call);
       }
       const result =
         name === 'sub' ? a - b : name === 'mul' ? a * b : name === 'div' ? a / b : a % b;
@@ -5065,6 +5107,7 @@ export class Compiler {
             sourcePath: resolved,
             disableWarnings: this.disableWarnings,
             readFile: this.readFile,
+            reportRuntimeErrors: this.reportRuntimeErrors,
           },
           { cache: this.moduleCache, loading: this.loadingModules, inputState: this.inputState },
         );
@@ -5078,6 +5121,7 @@ export class Compiler {
               col: d.col,
               length: d.length ?? 1,
               severity: d.severity,
+              phase: d.phase,
               message:
                 d.severity === 'error'
                   ? `require 加载模块失败（${spec}）：${d.message}`
@@ -5092,6 +5136,7 @@ export class Compiler {
             call.col,
             call.length,
             this.currentFile ?? undefined,
+            subErrors[0].phase,
           );
         }
         for (const d of result.diagnostics) {
@@ -5150,7 +5195,7 @@ export class Compiler {
         if (!this.truthy(condVal)) break;
         iterations++;
         if (iterations > this.options.maxLoopIterations) {
-          this.fail(`while 循环次数超过上限 ${this.options.maxLoopIterations}`, call);
+          this.failRuntime(`while 循环次数超过上限 ${this.options.maxLoopIterations}`, call);
         }
         this.callThunk(bodyFn, [], call);
       }
