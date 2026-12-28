@@ -1149,3 +1149,46 @@ test('EXCL LSP: macro colon does not turn following top-level words into types',
     await client.close();
   }
 });
+
+test('EXCL LSP: object bracket key completion and [ trigger', async () => {
+  const client = await setup();
+  try {
+    const triggers = client.initializeResult.capabilities.completionProvider?.triggerCharacters ?? [];
+    assert.ok(triggers.includes('['), JSON.stringify(triggers));
+    const cases = [
+      { name: 'empty brackets', marked: 'cfg={host="a" port=1}\nprint($cfg[|])', expected: ['host', 'port'], quoted: true },
+      { name: 'empty string key', marked: 'cfg={host="a" port=1}\nprint($cfg["|"])', expected: ['host', 'port'], quoted: false },
+      { name: 'prefixed string key', marked: 'cfg={host="a" port=1}\nprint($cfg["p|"])', expected: ['port'], quoted: false },
+      { name: 'nested brackets', marked: 'cfg={db={name="x"}}\nprint($cfg.db[|])', expected: ['name'], quoted: true },
+    ];
+    for (const item of cases) {
+      const marker = item.marked.indexOf('|');
+      const text = item.marked.slice(0, marker) + item.marked.slice(marker + 1);
+      const prefix = text.slice(0, marker);
+      const lines = prefix.split('\n');
+      const line = lines.length - 1;
+      const character = lines[lines.length - 1].length;
+      const uri = pathToFileURL(`/tmp/excl-bracket-${item.name.replace(/\s+/g, '-')}.excl`).href;
+      const wait = client.waitDiagnostics(uri);
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri, languageId: 'excl', version: 1, text },
+      });
+      await wait;
+      const completion = await client.request('textDocument/completion', {
+        textDocument: { uri },
+        position: { line, character },
+      });
+      assert.deepEqual(
+        completion.items.map((entry) => entry.label).sort(),
+        [...item.expected].sort(),
+        item.name,
+      );
+      if (item.expected.length === 1) {
+        const expectedNewText = item.quoted ? `"${item.expected[0]}"` : item.expected[0];
+        assert.equal(completion.items[0].textEdit.newText, expectedNewText, item.name);
+      }
+    }
+  } finally {
+    await client.close();
+  }
+});

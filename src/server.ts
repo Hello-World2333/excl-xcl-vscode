@@ -1983,31 +1983,20 @@ function exclDollarCompletion(
   return { isIncomplete: false, items };
 }
 
-/** `$obj.` / `$obj.pre` / `$obj.a.b.` 位置补全已推断对象的字段。 */
-function exclObjectPropertyCompletion(
-  doc: TextDocument,
-  text: string,
+/** 解析 `$var` 加上已有成员链后的当前对象字段列表。 */
+function exclObjectFieldsForReference(
+  varName: string,
+  chainText: string,
   offset: number,
   symbols: { symbol: ExclSymbol; fromInclude?: string }[],
-): CompletionList | null {
-  const before = text.slice(0, offset);
-  const match = /\$([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:\d+|"[^"]*"|'[^']*')\])*)\.([A-Za-z0-9_]*)$/.exec(before);
-  if (!match) return null;
-  const varName = match[1];
-  const chainText = match[2];
-  const prefix = match[3];
-  const prefixStart = offset - prefix.length;
-  let end = offset;
-  while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end += 1;
-  const range = Range.create(doc.positionAt(prefixStart), doc.positionAt(end));
-
+): ObjectFieldInfo[] {
   let baseSymbol: ExclSymbol | undefined;
   for (const { symbol, fromInclude } of symbols) {
     if (symbol.kind !== 'variable' && symbol.kind !== 'parameter') continue;
     if (symbol.name !== varName) continue;
     if (fromInclude || symbol.offset <= offset) baseSymbol = symbol;
   }
-  if (!baseSymbol?.type) return null;
+  if (!baseSymbol?.type) return [];
   const aliases = symbolTypeAliases(symbols);
   let currentType: string | undefined = baseSymbol.type;
   const segmentRegex = /\.([A-Za-z_][A-Za-z0-9_]*)|\[(\d+|"[^"]*"|'[^']*')\]/g;
@@ -2031,13 +2020,24 @@ function exclObjectPropertyCompletion(
       currentType = fields.find((candidate) => candidate.name === key)?.type;
     }
   }
-  const fields = currentType ? objectFieldsOfType(currentType, aliases) : [];
-  if (fields.length === 0) return null;
+  return currentType ? objectFieldsOfType(currentType, aliases) : [];
+}
+
+function buildObjectFieldCompletionItems(
+  doc: TextDocument,
+  fields: ObjectFieldInfo[],
+  prefix: string,
+  start: number,
+  end: number,
+  quoted: boolean,
+): CompletionItem[] {
+  const range = Range.create(doc.positionAt(start), doc.positionAt(end));
   const seen = new Set<string>();
   const items: CompletionItem[] = [];
   for (const field of fields) {
     if (!field.name.startsWith(prefix) || seen.has(field.name)) continue;
     seen.add(field.name);
+    const insertText = quoted ? `"${field.name}"` : field.name;
     items.push({
       label: field.name,
       kind: CompletionItemKind.Property,
@@ -2046,12 +2046,62 @@ function exclObjectPropertyCompletion(
         kind: MarkupKind.Markdown,
         value: `对象属性 \`${field.name}\`\n\n类型：\`${field.type}\``,
       },
-      insertText: field.name,
+      insertText,
       filterText: field.name,
-      textEdit: { range, newText: field.name },
+      textEdit: { range, newText: insertText },
       sortText: `0_${field.name}`,
     });
   }
+  return items;
+}
+
+/** `$obj.` / `$obj.pre` / `$obj.a.b.` 位置补全已推断对象的字段。 */
+function exclObjectPropertyCompletion(
+  doc: TextDocument,
+  text: string,
+  offset: number,
+  symbols: { symbol: ExclSymbol; fromInclude?: string }[],
+): CompletionList | null {
+  const before = text.slice(0, offset);
+  const match = /\$([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:\d+|"[^"]*"|'[^']*')\])*)\.([A-Za-z0-9_]*)$/.exec(before);
+  if (!match) return null;
+  const varName = match[1];
+  const chainText = match[2];
+  const prefix = match[3];
+  const prefixStart = offset - prefix.length;
+  let end = offset;
+  while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end += 1;
+  const fields = exclObjectFieldsForReference(varName, chainText, offset, symbols);
+  if (fields.length === 0) return null;
+  const items = buildObjectFieldCompletionItems(doc, fields, prefix, prefixStart, end, false);
+  return { isIncomplete: false, items };
+}
+
+/** `$obj[` / `$obj[]` / `$obj["` / `$obj["pre` 位置补全对象键名。 */
+function exclObjectBracketCompletion(
+  doc: TextDocument,
+  text: string,
+  offset: number,
+  symbols: { symbol: ExclSymbol; fromInclude?: string }[],
+): CompletionList | null {
+  const before = text.slice(0, offset);
+  const chainPattern = String.raw`((?:\.[A-Za-z_][A-Za-z0-9_]*|\[(?:\d+|"[^"]*"|'[^']*')\])*)`;
+  const inStringMatch = new RegExp(String.raw`\$([A-Za-z_][A-Za-z0-9_]*)${chainPattern}\["([^"]*)$`).exec(before);
+  const plainMatch = inStringMatch
+    ? null
+    : new RegExp(String.raw`\$([A-Za-z_][A-Za-z0-9_]*)${chainPattern}\[([A-Za-z0-9_]*)$`).exec(before);
+  const match = inStringMatch ?? plainMatch;
+  if (!match) return null;
+  const quoted = Boolean(inStringMatch);
+  const varName = match[1];
+  const chainText = match[2];
+  const prefix = match[3];
+  const prefixStart = offset - prefix.length;
+  let end = offset;
+  while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) end += 1;
+  const fields = exclObjectFieldsForReference(varName, chainText, offset, symbols);
+  if (fields.length === 0) return null;
+  const items = buildObjectFieldCompletionItems(doc, fields, prefix, prefixStart, end, !quoted);
   return { isIncomplete: false, items };
 }
 
@@ -2137,6 +2187,8 @@ function completeExcl(doc: TextDocument, position: Position): CompletionList {
   if (dollarCompletion) return dollarCompletion;
   const propertyCompletion = exclObjectPropertyCompletion(doc, text, offset, symbolEntries);
   if (propertyCompletion) return propertyCompletion;
+  const bracketCompletion = exclObjectBracketCompletion(doc, text, offset, symbolEntries);
+  if (bracketCompletion) return bracketCompletion;
   const modifierSlot = exclModifierSlotContext(text, offset, symbolEntries);
   if (modifierSlot) {
     const range = Range.create(doc.positionAt(modifierSlot.from), doc.positionAt(modifierSlot.to));
@@ -3523,7 +3575,7 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
       textDocumentSync: TextDocumentSyncKind.Incremental,
       completionProvider: {
         resolveProvider: false,
-        triggerCharacters: [' ', '(', '.', '$', '#', '"', '/'],
+        triggerCharacters: [' ', '(', '.', '[', '$', '#', '"', '/'],
       },
       hoverProvider: true,
       definitionProvider: true,
