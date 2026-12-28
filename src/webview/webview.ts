@@ -575,6 +575,8 @@ interface PreviewPayload {
   languageId?: string;
   pinned?: boolean;
   notesEnabled?: boolean;
+  inputText?: string;
+  inputFileName?: string;
   xcl?: string;
   svg?: string;
   renderError?: string;
@@ -599,6 +601,14 @@ function renderPreview(): void {
         <button type="button" id="preview-refresh" title="强制刷新预览">刷新</button>
       </div>
     </header>
+    <section class="preview-input-panel">
+      <div class="preview-input-head">
+        <label for="preview-input">input() 输入</label>
+        <button type="button" id="preview-input-file" title="选择文本文件作为 input() 的输入">选择输入文件</button>
+        <span id="preview-input-file-name" class="preview-input-file-name muted"></span>
+      </div>
+      <textarea id="preview-input" class="text-input preview-input-box" rows="3" spellcheck="false" placeholder="在此输入 input() 的文本，每行对应一次 input()；留空视为空输入"></textarea>
+    </section>
     <div id="preview-status" class="search-status muted"></div>
     <section class="preview-stage" id="preview-stage" aria-live="polite">
       <div class="preview-canvas" id="preview-canvas"></div>
@@ -631,6 +641,9 @@ function renderPreview(): void {
   const zoomLabel = document.getElementById('preview-zoom-label') as HTMLElement;
   const pinButton = document.getElementById('preview-pin') as HTMLButtonElement;
   const notesToggle = document.getElementById('preview-notes') as HTMLButtonElement;
+  const inputBox = document.getElementById('preview-input') as HTMLTextAreaElement;
+  const inputFileButton = document.getElementById('preview-input-file') as HTMLButtonElement;
+  const inputFileNameEl = document.getElementById('preview-input-file-name') as HTMLElement;
   let zoom = 1;
   let lastFileKey: string | null = null;
 
@@ -669,6 +682,11 @@ function renderPreview(): void {
       ? '关闭 XWiki 字形备注'
       : '在预览中显示 XWiki 字形备注（连接 XWiki 获取）';
     fileEl.textContent = fileName ? `${fileName}${langLabel ? ` · ${langLabel}` : ''}${pinLabel}` : '等待打开 .excl 或 .xcl 文件…';
+    const payloadInputText = typeof payload.inputText === 'string' ? payload.inputText : '';
+    if (inputBox.value !== payloadInputText && document.activeElement !== inputBox) {
+      inputBox.value = payloadInputText;
+    }
+    inputFileNameEl.textContent = payload.inputFileName ? `已选择：${payload.inputFileName}` : '';
 
     const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics : [];
     const renderWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
@@ -758,11 +776,27 @@ function renderPreview(): void {
     notesToggle.setAttribute('aria-pressed', enabled ? 'true' : 'false');
     vscode.postMessage({ type: 'preview.toggleNotes', enabled });
   });
+  inputBox.addEventListener('input', () => {
+    inputFileNameEl.textContent = '';
+    vscode.postMessage({ type: 'preview.input', text: inputBox.value });
+  });
+  inputFileButton.addEventListener('click', () => {
+    vscode.postMessage({ type: 'preview.pickInputFile' });
+  });
 
   window.addEventListener('message', (event) => {
-    const message = event.data as { type?: string; payload?: PreviewPayload };
+    const message = event.data as {
+      type?: string;
+      payload?: PreviewPayload;
+      text?: string;
+      fileName?: string;
+    };
     if (message.type === 'preview.update' && message.payload) {
       renderPayload(message.payload);
+    } else if (message.type === 'preview.inputValue') {
+      if (typeof message.text === 'string') inputBox.value = message.text;
+      inputFileNameEl.textContent =
+        typeof message.fileName === 'string' && message.fileName ? `已选择：${message.fileName}` : '';
     }
   });
 

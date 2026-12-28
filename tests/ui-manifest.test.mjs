@@ -23,9 +23,13 @@ test('manifest registers editor title buttons and shortcuts for all three tools'
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'excl' && item.scopes.dictionaryWord));
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'xcl' && item.scopes.dictionaryWord));
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.lockedFile'], undefined);
-  assert.equal(pkg.version, '0.1.19');
+  assert.equal(pkg.version, '0.1.20');
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.showNotes'].type, 'boolean');
   const webviewSource = fs.readFileSync(path.join(root, 'src/webview/webview.ts'), 'utf8');
   assert.match(webviewSource, /<button[^>]*id="preview-notes"/);
   assert.ok(!webviewSource.includes('id="preview-notes" />'));
+  assert.match(webviewSource, /<textarea[^>]*id="preview-input"/);
+  assert.match(webviewSource, /<button[^>]*id="preview-input-file"/);
+  assert.match(webviewSource, /preview\.pickInputFile/);
+  assert.match(webviewSource, /preview\.inputValue/);
 });

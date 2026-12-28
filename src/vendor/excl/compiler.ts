@@ -29,6 +29,8 @@ export interface CompileOptions {
   disableWarnings?: boolean;
   /** 可选的文件读取回调，用于读取未保存的编辑器内容或测试夹具。 */
   readFile?: (filePath: string) => string | undefined;
+  /** 提供给 EXCL input() 的输入流文本，按行消费；未提供视为空输入。 */
+  input?: string;
 }
 
 export interface OutputItem {
@@ -1442,6 +1444,8 @@ const FUNCTION_FIRST_BUILTINS = new Set([
   'cast',
   'isAssignable',
   'require',
+  'input',
+  'hasInput',
 ]);
 
 const BUILTINS = new Set([
@@ -1497,6 +1501,8 @@ const BUILTINS = new Set([
   'isAssignable',
   'require',
   'print',
+  'input',
+  'hasInput',
   'error',
   'return',
   'if',
@@ -1511,6 +1517,19 @@ const BUILTINS = new Set([
 /* ================================================================== *
  * 编译器/解释器
  * ================================================================== */
+
+interface InputState {
+  lines: string[];
+  index: number;
+}
+
+function createInputState(text: string | undefined): InputState {
+  if (!text) return { lines: [], index: 0 };
+  const lines = text.split(/\r?\n/);
+  // 末尾换行不产生额外的空行；输入 "\n" 仍表示一行空字符串。
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return { lines, index: 0 };
+}
 
 export class Compiler {
   diagnostics: Diagnostic[] = [];
@@ -1527,6 +1546,7 @@ export class Compiler {
   loadingModules: Set<string>;
   disableWarnings: boolean;
   private readFile?: (filePath: string) => string | undefined;
+  private inputState: InputState;
   /** 泛型函数调用期间的类型参数绑定栈；内层覆盖外层。 */
   typeParamStack: Map<string, TypeNode>[] = [];
   /** 编译期静态检查：记录所有出现过的函数字面量，用于对未调用函数也报告内部错误。 */
@@ -1541,7 +1561,7 @@ export class Compiler {
 
   constructor(
     options: CompileOptions = {},
-    moduleState?: { cache: Map<string, Value>; loading: Set<string> },
+    moduleState?: { cache: Map<string, Value>; loading: Set<string>; inputState?: InputState },
   ) {
     this.options = {
       maxCallDepth: options.maxCallDepth ?? 200,
@@ -1554,6 +1574,7 @@ export class Compiler {
     this.loadingModules = moduleState?.loading ?? new Set();
     this.disableWarnings = options.disableWarnings === true;
     this.readFile = options.readFile;
+    this.inputState = moduleState?.inputState ?? createInputState(options.input);
   }
 
   compile(source: string): CompileResult {
@@ -2689,6 +2710,14 @@ export class Compiler {
     }
     if (name === 'print') {
       return { type: nullType };
+    }
+    if (name === 'input') {
+      checkArgc(0, 0);
+      return { type: { kind: 'union', members: [strType, nullType] } };
+    }
+    if (name === 'hasInput') {
+      checkArgc(0, 0);
+      return { type: boolType };
     }
     if (name === 'add') {
       checkArgc(2, 2);
@@ -4450,6 +4479,18 @@ export class Compiler {
       return [NULL_VALUE];
     }
 
+    if (name === 'input') {
+      argcError(0, 0);
+      if (this.inputState.index >= this.inputState.lines.length) return [NULL_VALUE];
+      const line = this.inputState.lines[this.inputState.index++];
+      return [{ kind: 'str', value: line }];
+    }
+
+    if (name === 'hasInput') {
+      argcError(0, 0);
+      return [{ kind: 'bool', value: this.inputState.index < this.inputState.lines.length }];
+    }
+
     if (name === 'sub' || name === 'mul' || name === 'div' || name === 'mod') {
       argcError(2, 2);
       const a = needNum(ev(0), '第 1 个参数', args[0]);
@@ -5025,7 +5066,7 @@ export class Compiler {
             disableWarnings: this.disableWarnings,
             readFile: this.readFile,
           },
-          { cache: this.moduleCache, loading: this.loadingModules },
+          { cache: this.moduleCache, loading: this.loadingModules, inputState: this.inputState },
         );
         const result = sub.compile(moduleSource);
         const subErrors = result.diagnostics.filter((d) => d.severity === 'error');

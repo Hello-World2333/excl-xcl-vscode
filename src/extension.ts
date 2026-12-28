@@ -28,6 +28,8 @@ let previewTargetUri: string | undefined;
 let previewPinned = false;
 let previewTimer: ReturnType<typeof setTimeout> | undefined;
 let previewUpdateVersion = 0;
+let previewInputText = '';
+let previewInputFileName = '';
 const glyphNoteCache = new Map<string, string | null>();
 let glyphNotesCacheBase = '';
 const GLYPH_NOTE_BATCH_SIZE = 200;
@@ -253,6 +255,8 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
       previewPanel = undefined;
       previewPinned = false;
       previewTargetUri = undefined;
+      previewInputText = '';
+      previewInputFileName = '';
       if (previewTimer) {
         clearTimeout(previewTimer);
         previewTimer = undefined;
@@ -288,6 +292,27 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
           }
         }
         void updatePreview();
+      } else if (mode === 'preview' && message.type === 'preview.input') {
+        previewInputText = typeof message.text === 'string' ? message.text : '';
+        previewInputFileName = '';
+        schedulePreview(60);
+      } else if (mode === 'preview' && message.type === 'preview.pickInputFile') {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectMany: false,
+          openLabel: '选择输入文件',
+          filters: { '文本文件': ['txt', 'in', 'excl', 'xcl', 'json', 'csv', 'md'], '所有文件': ['*'] },
+        });
+        if (picked && picked[0]) {
+          const content = await fs.promises.readFile(picked[0].fsPath, 'utf8');
+          previewInputText = content;
+          previewInputFileName = path.basename(picked[0].fsPath);
+          await panel.webview.postMessage({
+            type: 'preview.inputValue',
+            text: previewInputText,
+            fileName: previewInputFileName,
+          });
+          schedulePreview(20);
+        }
       } else if (message.type === 'xwiki.search') {
         const requestId = typeof message.requestId === 'number' ? message.requestId : 0;
         try {
@@ -389,6 +414,8 @@ async function updatePreview(): Promise<void> {
         languageId: '',
         pinned: previewPinned,
         notesEnabled: vscode.workspace.getConfiguration('exclXcl').get<boolean>('preview.showNotes', false),
+        inputText: previewInputText,
+        inputFileName: previewInputFileName,
         xcl: '',
         svg: '',
         renderError: previewPinned
@@ -416,7 +443,12 @@ async function updatePreview(): Promise<void> {
   if (document.languageId === 'excl') {
     const disableWarnings = config.get<boolean>('diagnostics.disableWarnings', false);
     try {
-      const result = compileExcl(text, { sourcePath, disableWarnings, readFile: readFileOverlay });
+      const result = compileExcl(text, {
+        sourcePath,
+        disableWarnings,
+        readFile: readFileOverlay,
+        input: previewInputText,
+      });
       diagnostics = result.diagnostics.map((item) => {
         let file: string | undefined;
         if (item.file && sourcePath && path.resolve(item.file) !== path.resolve(sourcePath)) {
@@ -505,6 +537,8 @@ async function updatePreview(): Promise<void> {
       languageId: document.languageId,
       pinned: previewPinned,
       notesEnabled,
+      inputText: previewInputText,
+      inputFileName: previewInputFileName,
       xcl,
       svg,
       renderError,
