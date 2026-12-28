@@ -23,11 +23,16 @@ test('manifest registers editor title buttons and shortcuts for all three tools'
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'excl' && item.scopes.dictionaryWord));
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'xcl' && item.scopes.dictionaryWord));
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.lockedFile'], undefined);
-  assert.equal(pkg.version, '0.1.29');
+  assert.equal(pkg.version, '0.1.30');
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.showNotes'].type, 'boolean');
   const webviewSource = fs.readFileSync(path.join(root, 'src/webview/webview.ts'), 'utf8');
   assert.match(webviewSource, /<button[^>]*id="preview-notes"/);
   assert.ok(!webviewSource.includes('id="preview-notes" />'));
+  assert.match(webviewSource, /id="preview-refresh"[^>]*>刷新<\/button>[\s\S]*?id="preview-refresh-notes"[^>]*>刷新备注<\/button>/);
+  assert.match(webviewSource, /type: 'preview\.refreshNotes'/);
+  const extensionSource = fs.readFileSync(path.join(root, 'src/extension.ts'), 'utf8');
+  assert.match(extensionSource, /message\.type === 'preview\.refreshNotes'/);
+  assert.match(extensionSource, /preview\.refreshNotes'[\s\S]{0,120}glyphNoteCache\.clear\(\)/);
   assert.match(webviewSource, /<textarea[^>]*id="preview-input"/);
   assert.match(webviewSource, /<button[^>]*id="preview-input-file"/);
   assert.match(webviewSource, /preview\.pickInputFile/);

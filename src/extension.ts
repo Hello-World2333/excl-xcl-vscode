@@ -276,6 +276,9 @@ function wirePanel(panel: vscode.WebviewPanel, mode: 'converter' | 'search' | 'p
         void vscode.window.showInformationMessage('已复制到剪贴板。');
       } else if (mode === 'preview' && (message.type === 'preview.ready' || message.type === 'preview.refresh')) {
         void updatePreview();
+      } else if (mode === 'preview' && message.type === 'preview.refreshNotes') {
+        glyphNoteCache.clear();
+        void updatePreview();
       } else if (mode === 'preview' && message.type === 'preview.toggleNotes') {
         await vscode.workspace
           .getConfiguration('exclXcl')

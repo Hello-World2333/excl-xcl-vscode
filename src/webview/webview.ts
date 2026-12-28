@@ -600,6 +600,7 @@ function renderPreview(): void {
         <span class="zoom-label" id="preview-zoom-label">100%</span>
         <button type="button" id="preview-zoom-in" title="放大">＋</button>
         <button type="button" id="preview-refresh" title="强制刷新预览">刷新</button>
+        <button type="button" id="preview-refresh-notes" title="清除 XWiki 备注缓存并重新获取备注">刷新备注</button>
       </div>
     </header>
     <section class="preview-input-panel">
@@ -775,6 +776,9 @@ function renderPreview(): void {
   });
   document.getElementById('preview-refresh')?.addEventListener('click', () => {
     vscode.postMessage({ type: 'preview.refresh' });
+  });
+  document.getElementById('preview-refresh-notes')?.addEventListener('click', () => {
+    vscode.postMessage({ type: 'preview.refreshNotes' });
   });
   pinButton.addEventListener('click', () => {
     const pinned = pinButton.getAttribute('aria-pressed') === 'true';
