@@ -1,6 +1,6 @@
 # EXCL / XCL 语言工具（VS Code 插件）
 
-面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.27。
+面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.28。
 
 ## 功能
 
@@ -21,7 +21,7 @@ npm test
 npm run vsix
 ```
 
-生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.27.vsix`（实际文件名以 `vsce` 输出为准）。
+生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.28.vsix`（实际文件名以 `vsce` 输出为准）。
 
 在 VS Code 中“扩展 → 从 VSIX 安装…”选择该文件即可。
 
