@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.33
+
+- 新增可配置的 EXCL / XCL 格式化器（`src/vendor/excl/format.ts`，与 EXCL 仓库 `src/format.ts` 同步）。
+  - EXCL：空白敏感记号流保留绑定/调用/索引/类型泛型/宏键紧贴关系与 `$x []` 独立数组实参语义；整理缩进、绑定符紧贴、单行花括号空格、空行；仅在括号/花括号内部按 `printWidth` 安全折行；顶层词行不被拆行。
+  - XCL：忽略源空白后按 `line()` 语义分行，合并结构函数内部空白，并在超宽时递归展开结构调用；支持 `indentSize` / `useTabs`。
+- VS Code 插件集成：注册 `DocumentFormattingEditProvider`，`[excl]` / `[xcl]` 默认使用 `linyun-host.excl-xcl-vscode` 格式化；新增 `exclXcl.format.enable`、`onSave`、`indentSize`、`useTabs`、`printWidth`、`spaceInsideBraces`、`finalNewline`、`trimTrailingWhitespace`、`maxBlankLines` 配置。
+- 新增 `excl format` CLI 命令（`--write` / `-o` / `--language` 及对应格式选项）；XCL 仓库 `xcl fmt` 改用同一格式化器并支持相同格式选项；同步 EXCL / XCL / VS Code 插件版本到 0.1.33。
+
 ## 0.1.32
 
 - 同步 EXCL 编译器函数重载支持：同一作用域重复 `name=fn(...)` 追加为重载组，按实参数量/类型匹配，支持默认参数、可变参数、字面量/联合/细粒度对象/定长数组/modifier/泛型候选，重复签名、歧义与无匹配报静态错误。

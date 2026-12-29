@@ -1,8 +1,8 @@
 {
   "name": "excl-xcl-vscode",
   "displayName": "EXCL / XCL 语言工具",
-  "description": "EXCL 与 XCL 的语法高亮、LSP（诊断/补全/跳转定义/重命名/悬停/文档符号）、实时预览、兴语换算器和 XWiki 自造字搜索。",
-  "version": "0.1.32",
+  "description": "EXCL 与 XCL 的语法高亮、LSP（诊断/补全/跳转定义/重命名/悬停/文档符号）、代码格式化、实时预览、兴语换算器和 XWiki 自造字搜索。",
+  "version": "0.1.33",
   "publisher": "linyun-host",
   "license": "MIT",
   "engines": {
@@ -171,6 +171,57 @@
           "type": "boolean",
           "default": false,
           "description": "在实时预览中显示 XWiki 字形备注（连接 XWiki API 获取，并绘制在字形下方）。"
+        },
+        "exclXcl.format.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "启用 EXCL / XCL 格式化器（“格式化文档”命令与保存时格式化都受此开关控制）。"
+        },
+        "exclXcl.format.onSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "保存 .excl / .xcl 文件时自动格式化（独立于 VS Code 的 editor.formatOnSave；两者任一开启即可在保存时格式化）。"
+        },
+        "exclXcl.format.indentSize": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 16,
+          "description": "格式化缩进宽度（空格数；XCL 多行结构调用也使用该宽度）。"
+        },
+        "exclXcl.format.useTabs": {
+          "type": "boolean",
+          "default": false,
+          "description": "格式化时使用制表符而不是空格缩进。"
+        },
+        "exclXcl.format.printWidth": {
+          "type": "number",
+          "default": 100,
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "自动折行的目标行宽；设为 0 关闭自动折行。"
+        },
+        "exclXcl.format.spaceInsideBraces": {
+          "type": "boolean",
+          "default": true,
+          "description": "格式化时在 EXCL 单行花括号内保留空格（如 { a=1 }）；关闭后写成 {a=1}。"
+        },
+        "exclXcl.format.finalNewline": {
+          "type": "boolean",
+          "default": true,
+          "description": "格式化结果在文件末尾保留换行符。"
+        },
+        "exclXcl.format.trimTrailingWhitespace": {
+          "type": "boolean",
+          "default": true,
+          "description": "格式化时移除行尾空白。"
+        },
+        "exclXcl.format.maxBlankLines": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0,
+          "maximum": 20,
+          "description": "格式化结果中最多保留的连续空行数；0 表示删除空行。"
         }
       }
     },
@@ -236,10 +287,12 @@
     ],
     "configurationDefaults": {
       "[excl]": {
-        "editor.semanticHighlighting.enabled": true
+        "editor.semanticHighlighting.enabled": true,
+        "editor.defaultFormatter": "linyun-host.excl-xcl-vscode"
       },
       "[xcl]": {
-        "editor.semanticHighlighting.enabled": true
+        "editor.semanticHighlighting.enabled": true,
+        "editor.defaultFormatter": "linyun-host.excl-xcl-vscode"
       }
     }
   },
