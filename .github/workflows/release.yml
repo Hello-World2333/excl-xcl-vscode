@@ -1,9 +1,10 @@
-name: Build and Release VSIX
+name: Test and Release VSIX
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -29,27 +30,29 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Check tag matches package version
-        shell: bash
-        run: |
-          VERSION="$(node -p "require('./package.json').version")"
-          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match package version v${VERSION}"
-            exit 1
-          fi
-
-      - name: Package VSIX
-        run: npm run vsix
-
-      - name: Publish GitHub Release
+      - name: Package and publish GitHub Release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping."
+            exit 0
+          fi
+          npm run vsix
           VSIX="excl-xcl-vscode-${VERSION}.vsix"
           test -f "${VSIX}"
-          gh release create "${GITHUB_REF_NAME}" "${VSIX}" \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes \
-            --verify-tag
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" "${VSIX}" \
+              --title "${TAG}" \
+              --generate-notes
+          else
+            gh release create "${TAG}" "${VSIX}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
