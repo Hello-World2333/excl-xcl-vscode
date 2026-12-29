@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.38
+
+- 修复 EXCL 数组字面量中的多返回值展开：`[unpack($arr)]`、`[start unpack($arr) end]` 以及数组字面量中的多返回值函数调用会把全部返回值依次展开为数组元素，不再是只取第一个值；带类型数组的每个展开元素同样逐个做类型检查，固定长度按展开后的元素总数校验。
+- 同步 EXCL / XCL / VS Code 插件版本到 0.1.38。
+
 ## 0.1.37
 
 - 格式化器新增并实现全部 `.exclfmt.json` 风格选项：`linePipeIndent`、`breakAfterNewline`、`continuationIndentSize`、`lineEnding`、`wrapMode`、`spaceInsideBrackets`、`closingBracketOnOwnLine`、`objectWrap`、`blankLinesAfterDirectives`、`blankLinesBetweenDeclarations`、`alignTrailingComments`、`spaceBeforeLineComment`，并在配置校验中严格检查类型、范围与枚举值。

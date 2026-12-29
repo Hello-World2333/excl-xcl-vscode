@@ -5337,10 +5337,12 @@ export class Compiler {
           const elemType = expArray.elem;
           const items: Value[] = [];
           for (const el of expr.elements) {
-            let v = this.evalExpr(el, scope, elemType);
-            v = this.coerceLiteral(v, elemType, el);
-            this.checkValue(v, elemType, el, '数组元素');
-            items.push(v);
+            const rawValues = this.evalArgRawValues(el, scope, elemType);
+            for (const raw of rawValues) {
+              let v = this.coerceLiteral(raw, elemType, el);
+              this.checkValue(v, elemType, el, '数组元素');
+              items.push(v);
+            }
           }
           if (expArray.length !== undefined && items.length !== expArray.length) {
             this.fail(`数组长度应为 ${expArray.length}，得到 ${items.length}`, expr);
@@ -5353,7 +5355,9 @@ export class Compiler {
           };
         } else {
           const items: Value[] = [];
-          for (const el of expr.elements) items.push(this.evalExpr(el, scope, undefined));
+          for (const el of expr.elements) {
+            items.push(...this.evalArgRawValues(el, scope, undefined));
+          }
           let elemType: TypeNode = { kind: 'prim', name: 'any' };
           if (items.length > 0) {
             const firstType = this.valueType(items[0]);
