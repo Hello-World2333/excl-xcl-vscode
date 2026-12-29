@@ -409,7 +409,10 @@ function formatDocumentEdits(document: vscode.TextDocument): vscode.TextEdit[] {
     return [];
   }
   const source = document.getText();
-  const result = formatCode(source, document.languageId, options);
+  const result = formatCode(source, document.languageId, options, {
+    filePath: document.uri.scheme === 'file' ? document.uri.fsPath : undefined,
+    readFile: readFileOverlay,
+  });
   if (!result.changed) return [];
   const fullRange = new vscode.Range(document.positionAt(0), document.positionAt(source.length));
   return [vscode.TextEdit.replace(fullRange, result.text)];

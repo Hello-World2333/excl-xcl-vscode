@@ -63,3 +63,17 @@ test('vendored format config uses .exclfmt.json with all format options', () => 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('vendored formatter respects macro keys from included files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-macro-cfg-'));
+  try {
+    const macrosPath = path.join(dir, 'macros.excl');
+    const mainPath = path.join(dir, 'main.excl');
+    fs.writeFileSync(macrosPath, '#define a|b "ok"\n', 'utf8');
+    const main = '#include "macros.excl"\nprint(a|b)\n';
+    const result = formatCode(main, 'excl', {}, { filePath: mainPath });
+    assert.match(result.text, /print\(a\|b\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
