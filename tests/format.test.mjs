@@ -10,7 +10,7 @@ import {
   resolveFormatOptions,
 } from '../src/vendor/excl/formatConfig.ts';
 
-test('vendored formatter formats EXCL and XCL with indentSize/printWidth', () => {
+test('vendored formatter formats EXCL and XCL with config options', () => {
   const excl = 'f = fn(a:number {\nprint("hi" $a)\n})\n';
   assert.equal(
     formatCode(excl, 'excl').text,
@@ -20,6 +20,10 @@ test('vendored formatter formats EXCL and XCL with indentSize/printWidth', () =>
     formatCode(excl, 'excl', { indentSize: 2, printWidth: 100 }).text,
     'f=fn(a:number {\n  print("hi" $a)\n})\n',
   );
+  assert.equal(
+    formatCode(excl, 'excl', { useTabs: true, spaceInsideBraces: false }).text,
+    'f=fn(a:number {\n\tprint("hi" $a)\n})\n',
+  );
   const xcl = 'lr( me   you ) line() me air';
   assert.equal(formatCode(xcl, 'xcl').text, 'lr(me you) line()\nme air\n');
   assert.equal(
@@ -28,12 +32,24 @@ test('vendored formatter formats EXCL and XCL with indentSize/printWidth', () =>
   );
 });
 
-test('vendored format config uses .exclfmt.json with only indentSize/printWidth', () => {
-  assert.deepEqual(parseFormatConfig('{"indentSize":2,"printWidth":60}', 'x'), {
-    indentSize: 2,
-    printWidth: 60,
-  });
-  assert.throws(() => parseFormatConfig('{"useTabs":true}', 'x'), /未知配置项 "useTabs"/);
+test('vendored format config uses .exclfmt.json with all format options', () => {
+  assert.deepEqual(
+    parseFormatConfig(
+      '{"indentSize":2,"useTabs":true,"printWidth":60,"spaceInsideBraces":false,"finalNewline":false,"trimTrailingWhitespace":false,"maxBlankLines":2}',
+      'x',
+    ),
+    {
+      indentSize: 2,
+      useTabs: true,
+      printWidth: 60,
+      spaceInsideBraces: false,
+      finalNewline: false,
+      trimTrailingWhitespace: false,
+      maxBlankLines: 2,
+    },
+  );
+  assert.throws(() => parseFormatConfig('{"indent":2}', 'x'), /未知配置项 "indent"/);
+  assert.throws(() => parseFormatConfig('{"useTabs":"yes"}', 'x'), /useTabs 必须是 true 或 false/);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-fmt-cfg-'));
   try {
     const configPath = path.join(dir, FORMAT_CONFIG_FILENAME);

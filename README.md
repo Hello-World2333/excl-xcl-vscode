@@ -1,6 +1,6 @@
 # EXCL / XCL 语言工具（VS Code 插件）
 
-面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.34。
+面向 EXCL 与 XCL（兴语）语言的 Visual Studio Code 插件，版本 0.1.35。
 
 ## 功能
 
@@ -10,7 +10,7 @@
   - XCL：与 `@linyun-host/xcl` 渲染 CLI 相同的解析/展开/笔画上限诊断，补全结构函数、修饰符与词典文字，悬停显示词典释义，加载字库的语义高亮（区分内置文字、结构函数与修饰符）。
 - **实时预览**：`EXCL / XCL: 打开实时预览` 打开侧边预览面板；默认跟随当前 `.excl`/`.xcl` 编辑器实时更新；点击预览工具栏的“固定”按钮可锁定当前文件，切换编辑器不影响预览目标，再次点击“已固定”取消固定并恢复跟随。EXCL 在内存中编译成 XCL 后直接用与 xcl CLI 相同的 renderer 渲染；编辑未保存的 `#include` / `require` 文件或磁盘文件变化时自动刷新预览。出错时显示诊断，同一文件保留上次有效画面并变暗（切换文件才清空）。支持缩放、诊断列表（跨文件错误显示所属文件名）、编译期 `print` 与 XCL 源码查看；工具栏“备注”开关（设置 `exclXcl.preview.showNotes`）会从 XWiki 拉取字形备注并绘制在字形下方。
 - **换算器**：与 `linyun-xing-wiki` 的 `units / numeralDsl / unitSelection` 对齐的精确有理数换算，支持十进制/七进制、循环小数、兴人单位，实时渲染 XCL 字形，`Enter` 或按钮插入编辑器（替换选区）；`Enter` 插入后自动关闭面板。
-- **代码格式化**：内置 EXCL / XCL 格式化器，默认接管 `excl` / `xcl` 的“格式化文档”（`Shift+Alt+F`）；配置来自仓库级 `.exclfmt.json`（只有 `indentSize`、`printWidth` 两个可选键），保存时格式化使用 VS Code 原生 `editor.formatOnSave`。EXCL 格式化保留空白敏感的紧贴语法（`name:Type=value`、`$var`、调用/成员访问/索引/类型泛型）与宏键（如 `#define - line()`、`#define . |`）的相邻关系，不会把独立的 `$x []` 合并成下标；XCL 以 `line()` 为唯一语义换行，按配置行宽展开过长的结构调用。
+- **代码格式化**：内置 EXCL / XCL 格式化器，默认接管 `excl` / `xcl` 的“格式化文档”（`Shift+Alt+F`）；配置来自仓库级 `.exclfmt.json`（支持 `indentSize`、`useTabs`、`printWidth`、`spaceInsideBraces`、`finalNewline`、`trimTrailingWhitespace`、`maxBlankLines`），保存时格式化使用 VS Code 原生 `editor.formatOnSave`。EXCL 格式化保留空白敏感的紧贴语法（`name:Type=value`、`$var`、调用/成员访问/索引/类型泛型）与宏键（如 `#define - line()`、`#define . |`）的相邻关系，不会把独立的 `$x []` 合并成下标；XCL 以 `line()` 为唯一语义换行，按配置行宽展开过长的结构调用。
 - **XWiki 自造字搜索**：调用 linyun-xing-wiki 公开 API（默认 `https://ipv4.linyun.host:62343/proxy/linyun/xwiki/`），支持 `hybrid` / `literal` 检索和“仅看自造字/社区释义”，每个结果带 XCL 字形预览、释义、来源与插入/复制按钮；插入后自动关闭面板。
 
 ## 使用
@@ -22,25 +22,30 @@ npm test
 npm run vsix
 ```
 
-生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.34.vsix`（实际文件名以 `vsce` 输出为准）。
+生成的 VSIX 在仓库根目录：`excl-xcl-vscode-0.1.35.vsix`（实际文件名以 `vsce` 输出为准）。
 
 在 VS Code 中“扩展 → 从 VSIX 安装…”选择该文件即可。
 
 ## 格式化
 
 - 格式化文档：对 `.excl` / `.xcl` 文档执行“格式化文档”（默认快捷键 `Shift+Alt+F`，或命令面板 `Format Document`）。插件已把 `[excl]` / `[xcl]` 的 `editor.defaultFormatter` 默认设为 `linyun-host.excl-xcl-vscode`。
-- 仓库配置：在项目里放一个 `.exclfmt.json`，插件从当前文件目录向上查找最近的配置；只有两个可选键：
+- 仓库配置：在项目里放一个 `.exclfmt.json`，插件从当前文件目录向上查找最近的配置；支持这些可选键：
 
   ```json
   {
     "indentSize": 4,
-    "printWidth": 100
+    "useTabs": false,
+    "printWidth": 100,
+    "spaceInsideBraces": true,
+    "finalNewline": true,
+    "trimTrailingWhitespace": true,
+    "maxBlankLines": 1
   }
   ```
 
-  `indentSize` 默认 `4`（1..16），`printWidth` 默认 `100`（`0` 表示不折行）。未知键会报错并放弃本次格式化。插件没有 `.format.*` 设置项。
+  `indentSize` 默认 `4`（1..16），`useTabs` 默认 `false`，`printWidth` 默认 `100`（`0` 表示不折行），`spaceInsideBraces` 默认 `true`，`finalNewline` 默认 `true`，`trimTrailingWhitespace` 默认 `true`，`maxBlankLines` 默认 `1`（`0` 删除空行）。未知键或非法值会报错并放弃本次格式化。插件没有 `.format.*` 设置项，这些选项只放在仓库配置文件里。
 - 保存时格式化：使用 VS Code 原生的 `"editor.formatOnSave": true`（全局或 `[excl]` / `[xcl]` 语言级）；插件不自建保存钩子。
-- 命令行：`excl fmt <file> [-o output | --write] [--config FILE]`，XCL 仓库同款 `xcl fmt`；详细规则见 EXCL 仓库 `docs/formatting.md`。
+- 命令行：`excl format <file> [-o output | --write] [--config FILE]`，XCL 仓库同款 `xcl format`；命令行不提供风格开关。详细规则见 EXCL 仓库 `docs/formatting.md`。
 
 ## 命令与快捷键
 

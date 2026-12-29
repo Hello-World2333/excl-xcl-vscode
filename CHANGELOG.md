@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.35
+
+- 格式化 CLI 子命令改回 `format`（`excl format` / `xcl format`），移除 `fmt`；命令行仍不提供任何风格开关。
+- `.exclfmt.json` 重新支持全部风格选项：`indentSize`、`useTabs`、`printWidth`、`spaceInsideBraces`、`finalNewline`、`trimTrailingWhitespace`、`maxBlankLines`；插件格式化读取同一份仓库配置。
+- 同步 EXCL / XCL / VS Code 插件版本到 0.1.35。
+
 ## 0.1.34
 
 - 重新设计格式化器配置：改为仓库级 `.exclfmt.json`，从被格式化文件所在目录向上查找最近配置；只保留两个可选键 `indentSize`（默认 4，1..16）与 `printWidth`（默认 100，0 不折行），其余风格固定。
