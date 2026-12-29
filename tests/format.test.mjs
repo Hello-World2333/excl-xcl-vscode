@@ -35,7 +35,7 @@ test('vendored formatter formats EXCL and XCL with config options', () => {
 test('vendored format config uses .exclfmt.json with all format options', () => {
   assert.deepEqual(
     parseFormatConfig(
-      '{"indentSize":2,"useTabs":true,"printWidth":60,"spaceInsideBraces":false,"finalNewline":false,"trimTrailingWhitespace":false,"maxBlankLines":2}',
+      '{"indentSize":2,"useTabs":true,"printWidth":60,"spaceInsideBraces":false,"finalNewline":false,"trimTrailingWhitespace":false,"maxBlankLines":2,"linePipeIndent":false,"breakAfterNewline":false,"continuationIndentSize":2,"lineEnding":"crlf","wrapMode":"onePerLine","spaceInsideBrackets":true,"closingBracketOnOwnLine":false,"objectWrap":"always","blankLinesAfterDirectives":1,"blankLinesBetweenDeclarations":2,"alignTrailingComments":true,"spaceBeforeLineComment":3}',
       'x',
     ),
     {
@@ -46,6 +46,18 @@ test('vendored format config uses .exclfmt.json with all format options', () => 
       finalNewline: false,
       trimTrailingWhitespace: false,
       maxBlankLines: 2,
+      linePipeIndent: false,
+      breakAfterNewline: false,
+      continuationIndentSize: 2,
+      lineEnding: 'crlf',
+      wrapMode: 'onePerLine',
+      spaceInsideBrackets: true,
+      closingBracketOnOwnLine: false,
+      objectWrap: 'always',
+      blankLinesAfterDirectives: 1,
+      blankLinesBetweenDeclarations: 2,
+      alignTrailingComments: true,
+      spaceBeforeLineComment: 3,
     },
   );
   assert.throws(() => parseFormatConfig('{"indent":2}', 'x'), /未知配置项 "indent"/);
@@ -62,6 +74,13 @@ test('vendored format config uses .exclfmt.json with all format options', () => 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('vendored formatter supports semantic newline pipe indentation and XCL newline word', () => {
+  assert.equal(formatCode('word line() | word\n', 'excl').text, 'word line()\n    | word\n');
+  assert.equal(formatCode('#define - line()\n#define . |\nword - . word\n', 'excl').text, '#define - line()\n#define . |\nword -\n    . word\n');
+  assert.equal(formatCode('word newline | word\n', 'xcl').text, 'word newline\n    | word\n');
+  assert.throws(() => parseFormatConfig('{"wrapMode":"bad"}', 'x'), /"fill" \/ "onePerLine"/);
 });
 
 test('vendored formatter respects macro keys from included files', () => {

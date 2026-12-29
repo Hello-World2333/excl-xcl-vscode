@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.37
+
+- 格式化器新增并实现全部 `.exclfmt.json` 风格选项：`linePipeIndent`、`breakAfterNewline`、`continuationIndentSize`、`lineEnding`、`wrapMode`、`spaceInsideBrackets`、`closingBracketOnOwnLine`、`objectWrap`、`blankLinesAfterDirectives`、`blankLinesBetweenDeclarations`、`alignTrailingComments`、`spaceBeforeLineComment`，并在配置校验中严格检查类型、范围与枚举值。
+- `linePipeIndent` 识别 `line()`、名为 `newline` 的 word 及宏展开为二者的语义换行，后接 `|`（含宏展开为 `|`）时换行并按 `continuationIndentSize` 缩进；`breakAfterNewline` 统一控制语义换行后是否强制断行。
+- 同步 EXCL / XCL / VS Code 插件版本到 0.1.37。
+
 ## 0.1.36
 
 - 修复 EXCL 格式化对宏键的处理：收集当前文件及递归 `#include` 文件中的全部 `#define` 宏键，任何宏键出现的位置都保留原始空白和紧邻关系，不再被 `|`、`{`、`}` 等格式化规则拆开或因折行断开；支持混合字母数字与标点的多记号宏键（如 `a|b`、`a{b`、`123abc`）。
