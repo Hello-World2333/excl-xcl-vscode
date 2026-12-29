@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.34
+
+- 重新设计格式化器配置：改为仓库级 `.exclfmt.json`，从被格式化文件所在目录向上查找最近配置；只保留两个可选键 `indentSize`（默认 4，1..16）与 `printWidth`（默认 100，0 不折行），其余风格固定。
+- 移除所有 `exclXcl.format.*` VS Code 设置项和自建的保存时格式化钩子；保存时格式化仅通过 VS Code 原生 `editor.formatOnSave`，插件只注册标准的 `DocumentFormattingEditProvider` 并默认接管 `[excl]` / `[xcl]` 格式化。
+- CLI 命令统一为 `fmt`（`excl fmt` / `xcl fmt`），移除全部格式命令行开关；改为自动读取 `.exclfmt.json` 或 `--config FILE`。
+- 新增 `src/vendor/excl/formatConfig.ts` 并同步 `format.ts`；同步 EXCL / XCL / VS Code 插件版本到 0.1.34。
+
 ## 0.1.33
 
 - 新增可配置的 EXCL / XCL 格式化器（`src/vendor/excl/format.ts`，与 EXCL 仓库 `src/format.ts` 同步）。

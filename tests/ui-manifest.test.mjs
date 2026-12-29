@@ -23,7 +23,7 @@ test('manifest registers editor title buttons and shortcuts for all three tools'
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'excl' && item.scopes.dictionaryWord));
   assert.ok(pkg.contributes.semanticTokenScopes.some((item) => item.language === 'xcl' && item.scopes.dictionaryWord));
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.lockedFile'], undefined);
-  assert.equal(pkg.version, '0.1.33');
+  assert.equal(pkg.version, '0.1.34');
   assert.equal(pkg.contributes.configuration.properties['exclXcl.preview.showNotes'].type, 'boolean');
   const webviewSource = fs.readFileSync(path.join(root, 'src/webview/webview.ts'), 'utf8');
   assert.match(webviewSource, /<button[^>]*id="preview-notes"/);
@@ -33,20 +33,20 @@ test('manifest registers editor title buttons and shortcuts for all three tools'
   const extensionSource = fs.readFileSync(path.join(root, 'src/extension.ts'), 'utf8');
   assert.equal(pkg.contributes.configurationDefaults['[excl]']['editor.defaultFormatter'], 'linyun-host.excl-xcl-vscode');
   assert.equal(pkg.contributes.configurationDefaults['[xcl]']['editor.defaultFormatter'], 'linyun-host.excl-xcl-vscode');
-  const formatProps = pkg.contributes.configuration.properties;
-  assert.equal(formatProps['exclXcl.format.enable'].default, true);
-  assert.equal(formatProps['exclXcl.format.onSave'].default, false);
-  assert.equal(formatProps['exclXcl.format.indentSize'].default, 4);
-  assert.equal(formatProps['exclXcl.format.useTabs'].default, false);
-  assert.equal(formatProps['exclXcl.format.printWidth'].default, 100);
-  assert.equal(formatProps['exclXcl.format.spaceInsideBraces'].default, true);
-  assert.equal(formatProps['exclXcl.format.finalNewline'].default, true);
-  assert.equal(formatProps['exclXcl.format.trimTrailingWhitespace'].default, true);
-  assert.equal(formatProps['exclXcl.format.maxBlankLines'].default, 1);
+  const formatProps = Object.keys(pkg.contributes.configuration.properties).filter((key) =>
+    key.startsWith('exclXcl.format.'),
+  );
+  assert.deepEqual(formatProps, []);
   assert.match(extensionSource, /registerDocumentFormattingEditProvider/);
-  assert.match(extensionSource, /onWillSaveTextDocument/);
-  assert.match(extensionSource, /formatConfig\.get<boolean>\('format\.onSave', false\)/);
-  assert.match(extensionSource, /format\.indentSize/);
+  assert.match(extensionSource, /resolveFormatOptions/);
+  assert.ok(!extensionSource.includes('onWillSaveTextDocument'));
+  assert.ok(!extensionSource.includes('format.onSave'));
+  const formatConfigSource = fs.readFileSync(
+    path.join(root, 'src/vendor/excl/formatConfig.ts'),
+    'utf8',
+  );
+  assert.match(formatConfigSource, /FORMAT_CONFIG_FILENAME = '\.exclfmt\.json'/);
+  assert.match(formatConfigSource, /仅支持 indentSize、printWidth/);
   assert.match(extensionSource, /message\.type === 'preview\.refreshNotes'/);
   assert.match(extensionSource, /preview\.refreshNotes'[\s\S]{0,120}glyphNoteCache\.clear\(\)/);
   assert.match(webviewSource, /<textarea[^>]*id="preview-input"/);

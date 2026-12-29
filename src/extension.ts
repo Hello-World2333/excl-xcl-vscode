@@ -14,6 +14,7 @@ import { collectXclTokens, renderXclSvg } from './renderPreview.ts';
 import { checkXclRenderable, makeSourceLineReader, mapXclPosToExclSource } from './renderCheck.ts';
 import { compileExcl } from './vendor/excl/compiler.ts';
 import { formatCode, type FormatLanguage, type FormatOptions } from './vendor/excl/format.ts';
+import { resolveFormatOptions } from './vendor/excl/formatConfig.ts';
 
 const DEFAULT_XWIKI_API = 'https://ipv4.linyun.host:62343/proxy/linyun/xwiki/';
 
@@ -392,25 +393,23 @@ function isFormattableLanguage(languageId: string): languageId is FormatLanguage
   return languageId === 'excl' || languageId === 'xcl';
 }
 
-function getFormatOptions(): FormatOptions {
-  const config = vscode.workspace.getConfiguration('exclXcl');
-  return {
-    indentSize: config.get<number>('format.indentSize', 4),
-    useTabs: config.get<boolean>('format.useTabs', false),
-    printWidth: config.get<number>('format.printWidth', 100),
-    spaceInsideBraces: config.get<boolean>('format.spaceInsideBraces', true),
-    finalNewline: config.get<boolean>('format.finalNewline', true),
-    trimTrailingWhitespace: config.get<boolean>('format.trimTrailingWhitespace', true),
-    maxBlankLines: config.get<number>('format.maxBlankLines', 1),
-  };
-}
-
 function formatDocumentEdits(document: vscode.TextDocument): vscode.TextEdit[] {
   if (!isFormattableLanguage(document.languageId)) return [];
-  const config = vscode.workspace.getConfiguration('exclXcl');
-  if (!config.get<boolean>('format.enable', true)) return [];
+  let options: FormatOptions = {};
+  try {
+    const startDir =
+      document.uri.scheme === 'file'
+        ? path.dirname(document.uri.fsPath)
+        : vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (startDir) options = resolveFormatOptions(startDir).options;
+  } catch (error) {
+    void vscode.window.showErrorMessage(
+      `EXCL/XCL 格式化配置错误：${error instanceof Error ? error.message : String(error)}`,
+    );
+    return [];
+  }
   const source = document.getText();
-  const result = formatCode(source, document.languageId, getFormatOptions());
+  const result = formatCode(source, document.languageId, options);
   if (!result.changed) return [];
   const fullRange = new vscode.Range(document.positionAt(0), document.positionAt(source.length));
   return [vscode.TextEdit.replace(fullRange, result.text)];
@@ -659,14 +658,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand('exclXcl.openPreview', openPreview),
     vscode.languages.registerDocumentFormattingEditProvider(formatSelector, {
       provideDocumentFormattingEdits: (document) => formatDocumentEdits(document),
-    }),
-    vscode.workspace.onWillSaveTextDocument((event) => {
-      if (!isFormattableLanguage(event.document.languageId)) return;
-      const formatConfig = vscode.workspace.getConfiguration('exclXcl');
-      if (!formatConfig.get<boolean>('format.enable', true)) return;
-      if (!formatConfig.get<boolean>('format.onSave', false)) return;
-      const edits = formatDocumentEdits(event.document);
-      if (edits.length > 0) event.waitUntil(Promise.resolve(edits));
     }),
     fileWatcher,
     fileWatcher.onDidChange(() => {
